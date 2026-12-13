@@ -1,0 +1,259 @@
+// Copyright 2026 Chris Molozian, and Midflight Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package midflight
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/novabyte/midflight/internal/yaml"
+)
+
+// TestTypeErrorStopsFile checks the documented rule that a type error, like
+// a syntax error, stops the reading of its file.
+func TestTypeErrorStopsFile(t *testing.T) {
+	t.Parallel()
+	path := writeFile(t, "a: x\nb: y\nzz: 1\n")
+	s := New(WithFiles(path), WithLogger(discard))
+	s.Define("a", 0, "")
+	s.Define("b", 0, "")
+	err := s.Init(t.Context())
+	wantError(t, err, ":1:4: a: yaml: cannot unmarshal")
+	if strings.Contains(err.Error(), "b:") || strings.Contains(err.Error(), "zz") {
+		t.Errorf("error %q, want only the first type error", err)
+	}
+}
+
+// TestErrorHints checks the hints of errors for a dotted key written flat and
+// for a scalar given to a list, mapping or struct.
+func TestErrorHints(t *testing.T) {
+	t.Parallel()
+	type pool struct{ Size int }
+	for _, tt := range []struct{ name, file, want string }{
+		{"flat key", "server.addr: x\n", `unknown key "server.addr" (keys nest in files: server: {addr: ...})`},
+		{"flat inner key", "server:\n  tls.cert: x\n", `unknown key "server.tls.cert" (keys nest in files: tls: {cert: ...})`},
+		{"flat unknown key", "server.nope: x\n", `unknown key "server.nope"`},
+		{"list", "hosts: a\n", `hosts: yaml: cannot unmarshal YAML string into Go []string (YAML list, e.g. [a, b])`},
+		{"map", "tags: a\n", `(YAML mapping, e.g. {a: 1, b: 2})`},
+		{"struct", "pool: [1]\n", `(YAML mapping of fields, e.g. {name: value})`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := New(WithFiles(writeFile(t, tt.file)), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+			s.Define("server.addr", "", "")
+			s.Define("server.tls.cert", "", "")
+			s.Define("hosts", []string{}, "")
+			s.Define("tags", map[string]int{}, "")
+			s.Define("pool", pool{}, "")
+			err := s.Init(t.Context())
+			wantError(t, err, tt.want)
+			if tt.name == "flat unknown key" && strings.Contains(err.Error(), "nest") {
+				t.Errorf("error %q has a hint for an unknown key", err)
+			}
+		})
+	}
+	// Text for a list of simple values is a comma list of its items, so only
+	// lists of other types get the hint.
+	s := New(WithLogger(discard))
+	s.Define("pools", []pool{}, "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, patch(s, "pools", "a", ""), "(YAML list, e.g. [a, b])")
+}
+
+// TestErrorTextBounded checks that errors show at most about 100 bytes of
+// the text of a file or a caller, quoted and escaped.
+func TestErrorTextBounded(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("k", 1<<20)
+	s := New(WithFiles(writeFile(t, "? "+long+"\n: 1\n")), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+	s.Define("a", 0, "")
+	err := s.Init(t.Context())
+	if err == nil || len(err.Error()) > 300 || !errors.Is(err, ErrUnknownKey) {
+		t.Errorf("error of %d bytes: %.300v", len(err.Error()), err)
+	}
+	if e, ok := errors.AsType[*Error](err); !ok || len(e.Key) > 110 {
+		t.Errorf("error %#v", e)
+	}
+	err = patch(s, long, "1", "admin")
+	if err == nil || len(err.Error()) > 300 || !errors.Is(err, ErrUnknownKey) {
+		t.Errorf("error of %d bytes", len(err.Error()))
+	}
+	s = New(WithFiles(writeFile(t, "\"a\u202eb\u2028\": 1\n")), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+	s.Define("a", 0, "")
+	wantError(t, s.Init(t.Context()), `unknown key "a\u202eb\u2028"`)
+}
+
+// TestErrorFields checks the fields of the *Error for each kind of problem,
+// and that errors.Is and errors.As still see the errors they wrap.
+func TestErrorFields(t *testing.T) {
+	// Not parallel: t.Setenv.
+	t.Setenv("EF_B", "x")
+	path := writeFile(t, "a: x\n")
+	s := New(WithFiles(path, filepath.Join(t.TempDir(), "missing.yaml")), WithEnvPrefix("EF"), WithLogger(discard))
+	s.Define("a", 0, "")
+	s.Define("b", 0, "")
+	s.Define("token", "", "", Secret())
+	err := s.Init(t.Context())
+	j, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		t.Fatalf("error %T", err)
+	}
+	var got []string
+	for _, err := range j.Unwrap() {
+		e, ok := errors.AsType[*Error](err)
+		if !ok {
+			t.Fatalf("error %T: %v", err, err)
+		}
+		got = append(got, e.Key+"|"+e.Source.String()+"|"+strings.TrimPrefix(e.Origin, filepath.Dir(path)))
+	}
+	want := []string{"a|file|/config.yaml:1:4", "|file|" + filepath.Join(t.TempDir(), "missing.yaml"), "b|env|$EF_B"}
+	if len(got) != 3 || got[0] != want[0] || got[2] != want[2] || !strings.HasSuffix(got[1], "missing.yaml") {
+		t.Errorf("errors %q, want %q", got, want)
+	}
+	if _, ok := errors.AsType[*yaml.SemanticError](err); !ok {
+		t.Error("the YAML error is not wrapped")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Error("the error of the missing file is not wrapped")
+	}
+	e, _ := errors.AsType[*Error](j.Unwrap()[0])
+	if msg := e.Err.Error(); strings.Contains(msg, "config.yaml") || strings.Contains(msg, "a: ") {
+		t.Errorf("Err %q repeats the origin or key", msg)
+	}
+
+	s = New(WithFiles(writeFile(t, "token: [x]\n")), WithLogger(discard))
+	s.Define("token", "", "", Secret())
+	err = s.Init(t.Context())
+	if e, ok := errors.AsType[*Error](err); !ok || e.Key != "token" || strings.Contains(e.Err.Error(), "[x]") {
+		t.Errorf("secret error %#v", e)
+	}
+}
+
+// TestErrors checks that Errors returns one *Error per problem, also through
+// wrapping errors. The count of unreported problems, and errors that are not
+// an *Error, each come back as an *Error of their own.
+func TestErrors(t *testing.T) {
+	t.Parallel()
+	collect := func(err error) (keys, msgs []string) {
+		for e := range Errors(err) {
+			keys = append(keys, e.Key)
+			msgs = append(msgs, e.Error())
+		}
+		return keys, msgs
+	}
+	if keys, _ := collect(nil); keys != nil {
+		t.Errorf("Errors(nil) = %q", keys)
+	}
+
+	var file strings.Builder
+	for i := range maxErrors + 3 {
+		fmt.Fprintf(&file, "k%d: 1\n", i)
+	}
+	s := New(WithFiles(writeFile(t, file.String())), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+	s.Define("a", 0, "", Dynamic())
+	err := s.Init(t.Context())
+	keys, msgs := collect(fmt.Errorf("loading: %w", err))
+	if len(keys) != maxErrors+1 || keys[0] != "k0" || keys[maxErrors] != "" || msgs[maxErrors] != "midflight: and 3 more errors" {
+		t.Errorf("Errors of an Init: %d problems, first %q, last %q: %q", len(keys), keys[0], keys[len(keys)-1], msgs[len(msgs)-1])
+	}
+	for e := range Errors(err) {
+		if e.Key == "" {
+			if _, ok := e.Err.(*moreErrors); !ok || e.Source != 0 || e.Origin != "" {
+				t.Errorf("count of the problems not reported: %#v", e)
+			}
+		}
+	}
+	n := 0
+	for range Errors(err) {
+		n++
+		break
+	}
+	if n != 1 {
+		t.Errorf("Errors went on after break: %d", n)
+	}
+
+	if keys, msgs := collect(patch(s, "a", "x", "admin")); len(keys) != 1 || keys[0] != "a" || !strings.Contains(msgs[0], "midflight: a: ") {
+		t.Errorf("Errors of an Override: %q %q", keys, msgs)
+	}
+	other := errors.New("something else")
+	var got []*Error
+	for e := range Errors(fmt.Errorf("context: %w", other)) {
+		got = append(got, e)
+	}
+	if len(got) != 1 || got[0].Error() != "context: something else" || !errors.Is(got[0], other) || got[0].Key != "" {
+		t.Errorf("Errors of another error: %#v", got)
+	}
+	for e := range Errors(fmt.Errorf("boom")) { // from no source, not from a default
+		if e.Source != 0 || e.Source.String() != "none" || e.Error() != "boom" {
+			t.Errorf("Errors of a plain error: source %d %q: %v", e.Source, e.Source, e)
+		}
+	}
+}
+
+// TestErrUnknownKey checks that errors.Is detects unknown keys from Override,
+// ClearOverride and files.
+func TestErrUnknownKey(t *testing.T) {
+	t.Parallel()
+	s := New(WithFiles(writeFile(t, "a: 1\nnope: 2\n")), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+	s.Define("a", 0, "", Dynamic())
+	for _, err := range []error{
+		patch(s, "nope", "1", ""),
+		clearKey(s, "nope", "admin"),
+		s.Init(t.Context()),
+	} {
+		if !errors.Is(err, ErrUnknownKey) {
+			t.Errorf("error %v is not ErrUnknownKey", err)
+		}
+	}
+	if err := patch(s, "a", "x", ""); errors.Is(err, ErrUnknownKey) {
+		t.Errorf("error %v is ErrUnknownKey", err)
+	}
+}
+
+// TestFileErrorWraps checks that a YAML error in a file, formatted like the
+// other file errors, still wraps the error of package yaml with its
+// position, except for secrets.
+func TestFileErrorWraps(t *testing.T) {
+	t.Parallel()
+	path := writeFile(t, "a: x\nb: x\n")
+	s := New(WithFiles(path), WithLogger(discard))
+	s.Define("a", 0, "", Dynamic())
+	err := s.Init(t.Context())
+	se, ok := errors.AsType[*yaml.SemanticError](err)
+	if !ok || se.Line != 1 || se.Column != 4 {
+		t.Errorf("error %v wraps %+v", err, se)
+	}
+	s = New(WithFiles(path), WithLogger(discard))
+	s.Define("a", 0, "", Secret(), Dynamic())
+	if _, ok := errors.AsType[*yaml.SemanticError](s.Init(t.Context())); ok {
+		t.Error("the error of a secret wraps the error of package yaml")
+	}
+}
+
+// TestYAMLHints checks the hints added for common YAML 1.2 mistakes, in
+// files and in text, and that secrets never get them.
+func TestYAMLHints(t *testing.T) {
+	t.Parallel()
+	newSet := func(text string) *Set {
+		s := New(WithFiles(writeFile(t, text)), WithLogger(discard))
+		s.Define("password", "", "", Dynamic())
+		s.Define("enabled", false, "", Dynamic())
+		s.Define("pin", "", "", Secret(), Dynamic())
+		return s
+	}
+	err := newSet("password: 12345\n").Init(t.Context())
+	wantError(t, err, "password: yaml: cannot unmarshal YAML number 12345 into Go string (quote it if it is text)")
+	s := newSet("enabled: yes\n")
+	wantError(t, s.Init(t.Context()), `enabled: yaml: cannot unmarshal YAML string "yes" into Go bool (use true or false)`)
+	wantError(t, patch(s, "enabled", "On", ""), `midflight: enabled: yaml: cannot unmarshal YAML string "On" into Go bool (use true or false)`)
+	if err := newSet("pin: 1234\n").Init(t.Context()); err == nil || strings.Contains(err.Error(), "quote") {
+		t.Errorf("secret error %v", err)
+	}
+}

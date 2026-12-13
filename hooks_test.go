@@ -1,0 +1,38 @@
+// Copyright 2026 Chris Molozian, and Midflight Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package midflight
+
+import "log/slog"
+
+// These unexported Options set the test hooks of a Set (see testHooks).
+// Programs cannot use them.
+
+// withLogDest returns an Option that sends the records of a Set without a
+// logger to h instead of the handler of slog.Default. Parallel tests use it
+// to check those records without slog.SetDefault.
+func withLogDest(h slog.Handler) Option {
+	return Option{func(o *options) { hooksOf(o).logDest = h }}
+}
+
+// withBeforeUpdate returns an Option that makes Set.set call fn before it
+// takes updateMu. The caller of Set.set has already passed Set.refused and
+// parsed the value, so fn lets a test run an Init in between.
+func withBeforeUpdate(fn func()) Option {
+	return Option{func(o *options) { hooksOf(o).beforeUpdate = fn }}
+}
+
+// withMaxQueue returns an Option that replaces maxQueue with n: the number
+// of notifications that may wait before they are folded (see Set.enqueue).
+// It lets a test fold after a few updates.
+func withMaxQueue(n int) Option {
+	return Option{func(o *options) { hooksOf(o).maxQueue = n }}
+}
+
+// hooksOf returns the test hooks of o, creating them if o has none.
+func hooksOf(o *options) *testHooks {
+	if o.hooks == nil {
+		o.hooks = new(testHooks)
+	}
+	return o.hooks
+}
