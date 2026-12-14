@@ -1328,7 +1328,7 @@ func TestGroupSectionChecks(t *testing.T) {
 	// restart-only).
 	replaceFile(t, path, "socket: {ping_period_ms: 30000}\n")
 	err := s.Reload(t.Context())
-	want := `midflight: after a restart: socket: ping 30000 not below pong 25000 (read socket.ping_period_ms from file "` + path + `:1:26")`
+	want := fmt.Sprintf("midflight: after a restart: socket: ping 30000 not below pong 25000 (read socket.ping_period_ms from file %q)", path+":1:26")
 	if err == nil || err.Error() != want {
 		t.Errorf("Reload: %v,\nwant %s", err, want)
 	}

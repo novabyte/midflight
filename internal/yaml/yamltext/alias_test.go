@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -225,7 +226,9 @@ func TestDecoderLazyAnchorsSuite(t *testing.T) {
 	})
 }
 
-// anchorMemory returns the bytes allocated to read in with d, warmed up.
+// anchorMemory returns the fewest bytes allocated by five reads of in with
+// d, warmed up, so that what the runtime allocates during one read does not
+// count.
 func anchorMemory(d *Decoder, in []byte, r func([]byte) io.Reader) uint64 {
 	read := func() {
 		if r != nil {
@@ -240,11 +243,15 @@ func anchorMemory(d *Decoder, in []byte, r func([]byte) io.Reader) uint64 {
 		}
 	}
 	read()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	read()
-	runtime.ReadMemStats(&after)
-	return after.TotalAlloc - before.TotalAlloc
+	least := uint64(math.MaxUint64)
+	for range 5 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		read()
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	return least
 }
 
 // TestDecoderUnusedAnchorMemory checks that an anchor on a large mapping
