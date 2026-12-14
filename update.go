@@ -23,7 +23,7 @@ import (
 // returns, Update applies them together, each with origin as its origin
 // (see [Var.Override]):
 //
-//	err := cfg.Update("admin", func(tx *midflight.Tx) error {
+//	err := cfg.Update(ctx, "admin", func(tx *midflight.Tx) error {
 //		tx.Override(primary, "db-2:5432")
 //		tx.Override(replica, "db-2:5432")
 //		return nil
@@ -43,11 +43,12 @@ import (
 //
 // Each change follows the rules of Var.Override, [Var.ClearOverride] or
 // Tx.Patch. Update checks the changes while it holds the lock of the
-// updates of s, then runs the Set checks once on all of them. It returns
-// once the values are applied, without waiting for their delivery, so an
-// observer may call it. The changes are delivered as one update: the
-// [Set.OnOverride] functions get one call, and an observer of
-// [Set.Observe] one call for all the changes.
+// updates of s, then runs the Set checks once on all of them. ctx bounds
+// the wait for that lock, as for Var.Override. It returns once the values
+// are applied, without waiting for their delivery, so an observer may
+// call it. The changes are delivered as one update: the [Set.OnOverride]
+// functions get one call, and an observer of [Set.Observe] one call for
+// all the changes.
 //
 // Before [Set.Init], Update checks and stages all the changes, or none,
 // for Init (see "Before Init" in the package docs).
@@ -61,6 +62,7 @@ import (
 //   - the values fail a Set check;
 //   - a check, a [WithEqual] or [WithClone] function or an unmarshaling
 //     method panics (see [PanicError]);
+//   - ctx is done before the lock is taken (the error wraps ctx.Err());
 //   - it is called by code that an update runs (see [ErrReentrant]). As
 //     Update runs the var checks while it holds the lock, this includes a
 //     var check that makes an update, unlike a check of the value given
@@ -70,8 +72,11 @@ import (
 // origin, or the joined errors of the Set checks that failed.
 // [MetricsHooks.Rejected] reports a refused update once.
 //
-// Update panics if fn is nil.
-func (s *Set) Update(origin string, fn func(*Tx) error) error {
+// Update panics if ctx or fn is nil.
+func (s *Set) Update(ctx context.Context, origin string, fn func(*Tx) error) error {
+	if ctx == nil {
+		panic("midflight: Set.Update called with a nil Context")
+	}
 	if fn == nil {
 		panic("midflight: Set.Update called with a nil function")
 	}
@@ -94,10 +99,13 @@ func (s *Set) Update(origin string, fn func(*Tx) error) error {
 	if len(tx.changes) == 0 {
 		return nil
 	}
-	s.trace(context.Background(), "midflight: updating vars", "origin", origin, "vars", len(tx.changes))
-	a, ok, err := s.change(tx.changes)
-	if !ok {
+	s.trace(ctx, "midflight: updating vars", "origin", origin, "vars", len(tx.changes))
+	a, err, wait := s.change(ctx, tx.changes)
+	switch {
+	case wait == ErrReentrant:
 		return reentrantError("Update called")
+	case wait != nil:
+		return &messageError{msg: updateCanceled("Update", wait), err: wait}
 	}
 	if err != nil && a.reason != 0 {
 		s.metricRejected(rejectedKey(err, tx.changes), SourceOverride, a.reason, err)
@@ -183,16 +191,22 @@ func (tx *Tx) Override[T any](v *Var[T], value T) {
 // It reaches every var by its key, including the fields of a Group bound
 // from their usage tag, which [Group.Var] cannot return, so it suits an
 // admin endpoint that takes changes from a request. The text is read as
-// that of an environment variable or a flag.
+// that of an environment variable, or of a flag, except that a list may
+// also be written a, b.
 //
 // For a struct or map var, or a pointer to one, the text merges onto the
 // value of the sources below the override: with files that give db
 // {host: prod.db, port: 5432}, "{port: 6432}" gives {host: prod.db, port:
-// 6432}. The override keeps its text, and every read of the sources
-// merges it again onto their new values. Such a read fails if the result
-// fails a check of the var, with an error that names the override and its
-// origin ("override "admin": db: ..."), until the override is cleared.
-// See "Sources and precedence" in the package docs.
+// 6432}, and so does "{host: null, port: 6432}". The override keeps its
+// text, and every read of the sources merges it again onto their new
+// values. Such a read fails if the result fails a check of the var, with
+// an error that names the override and its origin ("override "admin": db:
+// ..."), until the override is cleared. See "Sources and precedence" in
+// the package docs.
+//
+// A text that is null, such as "null" or "~", sets nothing, so Patch then
+// clears the override of the var, as [Tx.ClearOverride] does, except for a
+// var read from text as it is, such as a string, which takes it as it is.
 //
 // The text is read and checked when Update applies the changes. An
 // unknown key makes Update fail with an error that wraps [ErrUnknownKey].
@@ -215,10 +229,12 @@ func (tx *Tx) ClearOverride(key string) { tx.clear("ClearOverride", key) }
 // wins over op.Patch) is recorded as [Tx.ClearOverride] does, a patch as
 // [Tx.Patch] does, onto the sources of this node. A replace gives the
 // whole value, read onto no value below it (not even the default), also
-// for a struct or map var. A node replays the operations of one call of
-// an OnOverride function in one update, with the origin of the sender:
+// for a struct or map var: its text null, that of a nil pointer, gives
+// the zero value rather than nothing. A node replays the operations of
+// one call of an OnOverride function in one update, with the origin of
+// the sender:
 //
-//	err := cfg.Update("peer:"+id, func(tx *midflight.Tx) error {
+//	err := cfg.Update(ctx, "peer:"+id, func(tx *midflight.Tx) error {
 //		for _, op := range ops {
 //			tx.Apply(op)
 //		}
@@ -239,10 +255,16 @@ func (tx *Tx) Apply(op OverrideOp) {
 
 // patch records, for method, an override of the var of key from text: a
 // patch (see Tx.Patch) or, if whole, a replace whose text gives the whole
-// value (see Tx.Apply).
+// value (see Tx.Apply). A patch whose text is null sets nothing (see
+// base.nullText), so it records the clearing of the override; a replace
+// reads null as the zero value, as the text of a nil value is null.
 func (tx *Tx) patch(method, key, text string, whole bool) {
 	if e, ok := tx.lookup(method, key); ok {
-		tx.record(method, layerUpdate{e: e, src: SourceOverride, st: staged{ok: true, origin: tx.origin, texts: []string{text}}, given: true, whole: whole})
+		st := staged{ok: true, origin: tx.origin, texts: []string{text}}
+		if !whole && e.common().nullText(text) {
+			st = staged{origin: tx.origin}
+		}
+		tx.record(method, layerUpdate{e: e, src: SourceOverride, st: st, given: true, whole: whole})
 	}
 }
 

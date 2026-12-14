@@ -68,7 +68,7 @@ func TestCopyOnStore(t *testing.T) {
 	calls := 0
 	hosts.Observe(t.Context(), func(Change[[]string]) { calls++ })
 	in := []string{"b"}
-	if err := hosts.Override(in, "admin"); err != nil {
+	if err := hosts.Override(t.Context(), in, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -129,7 +129,7 @@ func TestCopyOnRead(t *testing.T) {
 			ops[0].Text = "hook"
 		})
 	}
-	if err := hosts.Override([]string{"b"}, "admin"); err != nil {
+	if err := hosts.Override(t.Context(), []string{"b"}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -140,7 +140,9 @@ func TestCopyOnRead(t *testing.T) {
 
 // TestStructStartsFromDefault checks that a source giving part of a struct
 // keeps the other fields from the sources below or the default, and leaves
-// the default unchanged.
+// the default unchanged, and that a null for the whole struct in a file
+// gives no value, so the default applies again (before, it gave the zero
+// value).
 func TestStructStartsFromDefault(t *testing.T) {
 	// Not parallel: t.Setenv.
 	def := poolCfg{Host: "localhost", Port: 5432, Tags: map[string]int{"a": 1}}
@@ -176,8 +178,8 @@ func TestStructStartsFromDefault(t *testing.T) {
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := db.Load(); !reflect.DeepEqual(got, poolCfg{}) {
-		t.Errorf("db from null = %+v, want the zero value", got)
+	if got, info := db.Load(), db.Info(); !reflect.DeepEqual(got, def) || info.Source != SourceDefault {
+		t.Errorf("db from null = %+v from %v, want the default", got, info.Source)
 	}
 }
 
@@ -202,7 +204,7 @@ func TestLayersUnchanged(t *testing.T) {
 	}
 	// The override hides the files, so the reload logs their new value.
 	// Reading the environment onto it must not have changed it.
-	if err := db.Override(poolCfg{Host: "o"}, "admin"); err != nil {
+	if err := db.Override(t.Context(), poolCfg{Host: "o"}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	replaceFile(t, path, "db: {host: b, tags: {g: 1}}\n")
@@ -220,7 +222,7 @@ func TestLayersUnchanged(t *testing.T) {
 	if strings.Contains(logs, "source=env") {
 		t.Errorf("the value the environment builds on the files is logged as hidden:\n%s", logs)
 	}
-	if err := db.ClearOverride("admin"); err != nil {
+	if err := db.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := db.Load(), (poolCfg{Host: "b", Port: 3, Tags: map[string]int{"a": 1, "g": 1, "e": 1}}); !reflect.DeepEqual(got, want) {
@@ -424,7 +426,7 @@ func TestWithClone(t *testing.T) {
 		t.Errorf("tls = %q", c.ServerName)
 	}
 	given := &tls.Config{ServerName: "o"}
-	if err := conf.Override(given, "admin"); err != nil {
+	if err := conf.Override(t.Context(), given, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	given.ServerName = "changed"
@@ -515,7 +517,7 @@ func TestNoMethodCalls(t *testing.T) {
 	if top.Load().Items[0] != "a" || nested.Load().C.Items[0] != "a" || nested.Load().Many["k"].Items[0] != "a" {
 		t.Error("a value read shares its list with the var")
 	}
-	if err := top.Override(counted{Items: []string{"b"}}, "admin"); err != nil {
+	if err := top.Override(t.Context(), counted{Items: []string{"b"}}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := top.Load().Items; !slices.Equal(got, []string{"b"}) {
@@ -565,17 +567,17 @@ func TestWithEqual(t *testing.T) {
 	}
 	version := func(e entry) uint64 { return reflect.ValueOf(e.state()).Elem().FieldByName("version").Uint() }
 	vt, vp, vh := version(top), version(ptr), version(h)
-	if err := top.Override("A", "admin"); err != nil {
+	if err := top.Override(t.Context(), "A", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	X := caseless("X")
-	if err := h.Override(holder{Name: "A", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
+	if err := h.Override(t.Context(), holder{Name: "A", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if version(top) != vt || version(h) != vh {
 		t.Errorf("versions %d %d, want %d %d: a value equal for the function of WithEqual changed", version(top), version(h), vt, vh)
 	}
-	if err := h.Override(holder{Name: "b", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
+	if err := h.Override(t.Context(), holder{Name: "b", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if version(h) == vh {
@@ -584,13 +586,13 @@ func TestWithEqual(t *testing.T) {
 	// Nil pointers are compared without the function, which would
 	// dereference them.
 	n := calls.Load()
-	if err := ptr.Override(nil, "admin"); err != nil {
+	if err := ptr.Override(t.Context(), nil, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if version(ptr) != vp || calls.Load() != n {
 		t.Errorf("nil pointer: version %d, want %d; %d calls", version(ptr), vp, calls.Load()-n)
 	}
-	if err := ptr.Override(&X, "admin"); err != nil {
+	if err := ptr.Override(t.Context(), &X, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if version(ptr) == vp {
@@ -627,8 +629,8 @@ func TestTimeEqual(t *testing.T) {
 	calls := 0
 	at.Observe(context.Background(), func(Change[time.Time]) { calls++ })
 	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	at.Override(t0, "")
-	at.Override(t0.In(time.FixedZone("X", 3600)), "") // same instant, so no change
+	at.Override(t.Context(), t0, "")
+	at.Override(t.Context(), t0.In(time.FixedZone("X", 3600)), "") // same instant, so no change
 	syncSet(t, s)
 	if calls != 2 {
 		t.Errorf("observer called %d times, want 2", calls)
@@ -658,10 +660,10 @@ func TestNoChange(t *testing.T) {
 	if err := patch(s, "limits", limits.String(), "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := x.Override(math.NaN(), "admin"); err != nil {
+	if err := x.Override(t.Context(), math.NaN(), "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := x.ClearOverride("admin"); err != nil {
+	if err := x.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Reload(t.Context()); err != nil {
@@ -711,7 +713,7 @@ func TestEqualPanicStoresNothing(t *testing.T) {
 	if st := s.Status(); st.Err == nil {
 		t.Errorf("status %+v, want the panic", st)
 	}
-	wantPanic(t, a.Override(panicky{99}, "admin"), "Equal", "a", "admin")
+	wantPanic(t, a.Override(t.Context(), panicky{99}, "admin"), "Equal", "a", "admin")
 	wantPanic(t, patch(s, "a", "{v: 99}", "admin"), "Equal", "a", "admin")
 	if a.Load() != (panicky{1}) {
 		t.Errorf("a = %v after the overrides", a.Load())
@@ -831,11 +833,11 @@ func TestClonePanics(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		p := wantPanic(t, f.Override(fragile{N: 13}, "admin"), "clone bug", "f", "admin")
+		p := wantPanic(t, f.Override(t.Context(), fragile{N: 13}, "admin"), "clone bug", "f", "admin")
 		if errors.Unwrap(p) != nil || p.kind != PanicClone {
 			t.Errorf("kind %v", p.kind)
 		}
-		wantError(t, token.Override(fragile{N: 13}, "admin"), "midflight: token: panic: (redacted, as token is secret)")
+		wantError(t, token.Override(t.Context(), fragile{N: 13}, "admin"), "midflight: token: panic: (redacted, as token is secret)")
 		if f.Load().N != 0 {
 			t.Error("the value changed")
 		}

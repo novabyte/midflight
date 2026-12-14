@@ -164,28 +164,35 @@ func wantSourcesError[T any](t *testing.T, def T, text, want string, opts ...Var
 }
 
 // TestTextLists checks that every text source (environment, flags,
-// Tx.Patch) reads lists by the same rules, with the same errors. Lists of
-// simple values and of IPv6 addresses with a port are comma-separated
-// items, [::1] alone is a YAML list, null is no list, and other lists are
-// YAML.
+// Tx.Patch) reads lists by the same rules, with the same errors, except
+// that a flag does not split at commas. Lists of simple values and of IPv6
+// addresses with a port are comma-separated items, or one item in a flag,
+// [::1] alone is a YAML list, null sets nothing (the default stays), []
+// is the empty list, and other lists are YAML. Before, null gave nil.
 func TestTextLists(t *testing.T) {
 	t.Parallel()
-	wantSources(t, []string{"d"}, " a:1 , b:2", []string{"a:1", "b:2"})
-	wantSources(t, []int{}, "1,2,3", []int{1, 2, 3})
-	wantSources(t, []time.Duration{}, "1s, 2m", []time.Duration{time.Second, 2 * time.Minute})
-	wantSources(t, []slog.Level{}, "debug,WARN", []slog.Level{slog.LevelDebug, slog.LevelWarn})
 	wantSources(t, []string{}, "a", []string{"a"})
 	wantSources(t, []string{}, "[a, 'b,c']", []string{"a", "b,c"})
-	wantSources(t, []string{}, "[::1]:7970, [fd00::2]:7970,10.0.0.3:7970", []string{"[::1]:7970", "[fd00::2]:7970", "10.0.0.3:7970"})
 	wantSources(t, []string{}, "[::1]:7970", []string{"[::1]:7970"})
-	wantSources(t, []netip.AddrPort{}, "[::1]:7970,[::2]:7970",
-		[]netip.AddrPort{netip.MustParseAddrPort("[::1]:7970"), netip.MustParseAddrPort("[::2]:7970")})
 	wantSources(t, []string{}, "[::1]", []string{"::1"}) // valid YAML: the list [::1]
-	wantSources(t, []string{"d"}, "null", []string(nil))
-	wantSources(t, []int{1}, " ~ ", []int(nil))
+	wantSources(t, []string{"d"}, "null", []string{"d"})
+	wantSources(t, []int{1}, " ~ ", []int{1})
 	wantSources(t, []string{"d"}, "[]", []string{})
 	wantSources(t, [][]int{}, "[[1], [2, 3]]", [][]int{{1}, {2, 3}})
 	wantSources(t, []point{}, "[{x: 1}]", []point{{X: 1}})
+	wantSources(t, []netip.AddrPort{}, "[::1]:7970", []netip.AddrPort{netip.MustParseAddrPort("[::1]:7970")})
+
+	// Comma-separated items, which a flag reads as one item.
+	wantItems(t, []string{"d"}, " a:1 , b:2", []string{"a:1", "b:2"}, "", []string{"a:1 , b:2"}, "")
+	wantItems(t, []string{}, "[::1]:7970, [fd00::2]:7970,10.0.0.3:7970", []string{"[::1]:7970", "[fd00::2]:7970", "10.0.0.3:7970"}, "",
+		[]string{"[::1]:7970, [fd00::2]:7970,10.0.0.3:7970"}, "")
+	wantItems(t, []string{}, "a,", nil, "item 2 of the list is empty", []string{"a,"}, "")
+	wantItems(t, []string{}, "[a]b, [c", nil, "unexpected content after node", []string{"[a]b, [c"}, "")
+	wantItems(t, []int{}, "1,2,3", []int{1, 2, 3}, "", nil, `item 1 of the list: yaml: cannot unmarshal YAML string "1,2,3" into Go int`)
+	wantItems(t, []time.Duration{}, "1s, 2m", []time.Duration{time.Second, 2 * time.Minute}, "", nil, `unknown unit "s, " in duration "1s, 2m"`)
+	wantItems(t, []slog.Level{}, "debug,WARN", []slog.Level{slog.LevelDebug, slog.LevelWarn}, "", nil, `level string "debug,WARN": unknown name`)
+	wantItems(t, []netip.AddrPort{}, "[::1]:7970,[::2]:7970",
+		[]netip.AddrPort{netip.MustParseAddrPort("[::1]:7970"), netip.MustParseAddrPort("[::2]:7970")}, "", nil, "mapping values are not allowed")
 
 	tooMany := Check(func(p []int) error {
 		if len(p) > 3 {
@@ -193,19 +200,87 @@ func TestTextLists(t *testing.T) {
 		}
 		return nil
 	})
-	wantSourcesError(t, []int{}, "1,,3", "item 2 of the list is empty (a list is [a, b] or a, b)")
-	wantSourcesError(t, []int{}, "1,x", `item 2 of the list: yaml: cannot unmarshal YAML string "x" into Go int`)
-	wantSourcesError(t, []int{}, "1,2,3,4", "too many", tooMany)
-	wantSourcesError(t, []string{}, "a,", "item 2 of the list is empty")
+	wantItems(t, []int{}, "1,,3", nil, "item 2 of the list is empty", nil, `cannot unmarshal YAML string "1,,3" into Go int`)
+	wantItems(t, []int{}, "1,x", nil, `item 2 of the list: yaml: cannot unmarshal YAML string "x" into Go int`, nil, `"1,x"`)
+	wantItems(t, []int{}, "1,2,3,4", nil, "too many", nil, `"1,2,3,4"`, tooMany)
 	// A YAML list with a typo is not read as items.
 	wantSourcesError(t, []string{}, "[a, b", "yaml: line 1, column 6: unexpected end of input in flow collection")
 	wantSourcesError(t, []string{}, `["[::1]:7970"`, "unexpected end of input in flow collection")
-	wantSourcesError(t, []string{}, "[a]b, [c", "unexpected content after node")
 	// Other lists accept only YAML lists.
 	wantSourcesError(t, []point{}, "{x: 1}", "(YAML list, e.g. [a, b])")
 	wantSourcesError(t, [][]int{}, "1,2", "(YAML list, e.g. [a, b])")
 	// The errors of a secret list do not show the text.
 	wantSourcesError(t, []int{}, "1,s3cret", "invalid value for v (redacted)", Secret())
+	wantSourcesError(t, []int{}, "s3cret", "invalid value for v (redacted)", Secret())
+}
+
+// wantItems checks that the environment and Tx.Patch read text, a list
+// of items separated by commas, as want, or reject it with an error that
+// contains err if err is not empty, and that a flag reads it as one item:
+// flagWant, or an error that contains flagErr if flagErr is not empty.
+func wantItems[T any](t *testing.T, def T, text string, want T, err string, flagWant T, flagErr string, opts ...VarOption) {
+	t.Helper()
+	r := readSources(t, def, text, opts...)
+	for _, i := range []int{0, 2} {
+		switch {
+		case err == "" && (r.errs[i] != nil || !reflect.DeepEqual(r.values[i], want)):
+			t.Errorf("%s %q gives %#v, %v; want %#v", textSources[i], text, r.values[i], r.errs[i], want)
+		case err != "" && (r.errs[i] == nil || !strings.Contains(r.errs[i].Error(), err)):
+			t.Errorf("%s %q: error %v, want %q", textSources[i], text, r.errs[i], err)
+		}
+	}
+	switch {
+	case flagErr == "" && (r.errs[1] != nil || !reflect.DeepEqual(r.values[1], flagWant)):
+		t.Errorf("flag %q gives %#v, %v; want %#v", text, r.values[1], r.errs[1], flagWant)
+	case flagErr != "" && (r.errs[1] == nil || !strings.Contains(r.errs[1].Error(), flagErr)):
+		t.Errorf("flag %q: error %v, want %q", text, r.errs[1], flagErr)
+	}
+}
+
+// TestBoolText checks that the text of a bool, of a named bool type, of a
+// *bool and of a Redacted[bool] takes the forms of strconv.ParseBool
+// through every text source, with the same errors for other text, that a
+// bool flag still works without a value, and that files take only the
+// YAML booleans. Before, 1 and t were errors, so -debug=1 failed.
+func TestBoolText(t *testing.T) {
+	t.Parallel()
+	type toggle bool
+	for _, text := range []string{"1", "t", "T", "TRUE", "true", "True", " 1 ", "1\n"} {
+		wantSources(t, false, text, true)
+		wantSources(t, toggle(false), text, toggle(true))
+		wantSources(t, (*bool)(nil), text, new(true))
+		wantSources(t, Redact(false), text, Redact(true))
+	}
+	for _, text := range []string{"0", "f", "F", "FALSE", "false", "False"} {
+		wantSources(t, true, text, false)
+		wantSources(t, Redact(true), text, Redact(false))
+	}
+	for _, text := range []string{"2", "yes", "tRUE", "'1'", "!!str t", "01", "1 0"} {
+		wantSourcesError(t, false, text, "into Go bool")
+	}
+	wantSourcesError(t, false, "y", "(use true or false)")
+	wantSources(t, new(true), "null", new(true))
+
+	flags := newFlags()
+	s := New(WithFlags(flags), WithLogger(discard))
+	debug := s.Define("debug", false, "")
+	quiet := s.Define("quiet", true, "")
+	verbose := s.Define("verbose", Redact(false), "")
+	if err := flags.Parse([]string{"-debug", "-quiet=0", "-verbose=T"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !debug.Load() || quiet.Load() || !verbose.Load().Reveal() {
+		t.Errorf("debug %v, quiet %v, verbose %v", debug.Load(), quiet.Load(), verbose.Load().Reveal())
+	}
+
+	for _, text := range []string{"1", "t", "F"} {
+		s := New(WithFiles(writeFile(t, "debug: "+text+"\n")), WithLogger(discard))
+		s.Define("debug", false, "")
+		wantError(t, s.Init(t.Context()), "into Go bool")
+	}
 }
 
 // TestTextRoundTrip checks that the text of a list (Info.Text and the
@@ -237,7 +312,7 @@ func roundTrip[T any](t *testing.T, v T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Override(v, "test"); err != nil {
+	if err := f.Override(t.Context(), v, "test"); err != nil {
 		t.Fatal(err)
 	}
 	text := f.Info().Text
@@ -421,7 +496,7 @@ func TestTextMerge(t *testing.T) {
 
 	// Var.Override replaces the whole value; Tx.Patch text merges onto
 	// the flag.
-	if err := db.Override(mergeCfg{Port: 7}, "admin"); err != nil {
+	if err := db.Override(t.Context(), mergeCfg{Port: 7}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Load(); !reflect.DeepEqual(got, mergeCfg{Port: 7}) {
@@ -441,7 +516,7 @@ func TestTextMerge(t *testing.T) {
 	if got, want := m.Load(), map[string]int{"d": 0, "g": 1, "o": 1}; !reflect.DeepEqual(got, want) {
 		t.Errorf("m overridden from text = %v, want %v (from the flag)", got, want)
 	}
-	if err := db.ClearOverride("admin"); err != nil {
+	if err := db.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Load(); !reflect.DeepEqual(got, flagged) || db.Info().Source != SourceFlag {
@@ -550,7 +625,7 @@ func TestTextValues(t *testing.T) {
 			return
 		}
 		got := infoOf(s, key).Value
-		if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want) {
+		if goString(got) != goString(want) {
 			t.Errorf("Override(%q, %q): value %#v, want %#v", key, text, got, want)
 		}
 	}
@@ -586,7 +661,7 @@ func TestTextValues(t *testing.T) {
 	check(t, s, "strings", "[a, b]", []string{"a", "b"})
 	check(t, s, "map", "{x: 1}", map[string]int{"x": 1})
 	check(t, s, "point", "{x: 1, y: 2}", point{1, 2})
-	check(t, s, "ptr", "null", (*int)(nil))
+	check(t, s, "ptr", "5", new(5))
 	check(t, s, "addr", "10.0.0.1", netip.MustParseAddr("10.0.0.1"))
 	check(t, s, "any", "[1, a]", []any{int64(1), "a"})
 
@@ -615,7 +690,7 @@ func TestTextValues(t *testing.T) {
 		e, _ := s.lookup(info.Key)
 		text := fmt.Sprint(e) // Var.String
 		v, err := parseText(e, text)
-		if err != nil || fmt.Sprintf("%#v", v) != fmt.Sprintf("%#v", info.Value) {
+		if err != nil || goString(v) != goString(info.Value) {
 			t.Errorf("%s: text %q parses as %#v, %v; want %#v", info.Key, text, v, err, info.Value)
 		}
 	}

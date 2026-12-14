@@ -89,7 +89,7 @@ func TestOverridePatch(t *testing.T) {
 	}
 
 	// Var.Override replaces the whole value, so the files are hidden.
-	if err := db.Override(patchDB{Port: 7}, "admin"); err != nil {
+	if err := db.Override(t.Context(), patchDB{Port: 7}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	setFile(fsys, "config.yaml", "db: {host: prod3.db}\n")
@@ -288,10 +288,11 @@ func TestOverridePatchRestartOnly(t *testing.T) {
 // TestNullDeletes checks that an explicit null deletes a map entry from
 // every source that builds on the one below, as in a JSON merge patch: a
 // file onto the default, the environment, a flag and an override. This
-// holds at any depth and whatever the type of the map values. A null gives
-// the zero value to a struct field or a whole value, an empty value adds no
-// entry, and a list replaces the list below whole. Before, a null left the
-// zero value in the map ("a": "").
+// holds at any depth and whatever the type of the map values. A null for a
+// struct field or a whole value sets nothing, so the value below stays, an
+// empty value adds no entry, and a list replaces the list below whole.
+// Before, a null left the zero value in the map ("a": ""), and gave the
+// zero value to a field or a whole value.
 func TestNullDeletes(t *testing.T) {
 	t.Parallel()
 	fsys := fstest.MapFS{}
@@ -314,11 +315,11 @@ func TestNullDeletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPatched(t, m, map[string]int{"d": 4, "e": 5, "f": 6}, SourceFlag, "-m")
-	wantPatched(t, st, patchDB{Port: 1, Tags: map[string]int{"y": 2}}, SourceFile, "config.yaml:2:5")
+	wantPatched(t, st, patchDB{Host: "h", Port: 1, Tags: map[string]int{"y": 2}}, SourceFile, "config.yaml:2:5")
 	wantPatched(t, ptrs, map[string]*int{"b": new(2)}, SourceFile, "config.yaml:3:7")
 	wantPatched(t, anys, map[string]any{"n": map[string]any{"y": int64(1)}}, SourceFile, "config.yaml:4:7")
 	wantPatched(t, list, []map[string]int{{"b": 2}}, SourceFile, "config.yaml:5:7")
-	wantPatched(t, whole, map[string]int{"b": 2}, SourceEnv, "$APP_WHOLE")
+	wantPatched(t, whole, map[string]int{"a": 1, "b": 2}, SourceEnv, "$APP_WHOLE")
 	if err := patch(s, "m", "{d: null, g: 7}", "admin"); err != nil {
 		t.Fatal(err)
 	}
@@ -396,4 +397,81 @@ func TestOverridePatchSecret(t *testing.T) {
 	if got := logs.String(); strings.Contains(got, "s3cret") {
 		t.Errorf("secret shown in the logs:\n%s", got)
 	}
+}
+
+// TestNullSetsNothing checks that a null gives no value through every
+// source, so the source below applies, as removing a member of a JSON
+// merge patch (RFC 7386) does: a file key (also for a pointer, an any, a
+// list or a map var), an environment variable, a flag (a list flag adds no
+// item) and Tx.Patch (which clears the override). In a struct merged onto
+// the value below, a null field keeps the value below, also for a pointer
+// field, while a null map entry is deleted. A string var takes the text
+// null as it is, and [] sets an empty list. Only an override with the
+// value, or the replace that Set.Overrides gives for it, sets a pointer
+// to nil. Before, a null gave the zero value.
+func TestNullSetsNothing(t *testing.T) {
+	t.Parallel()
+	fsys := fstest.MapFS{}
+	setFile(fsys, "base.yaml", "port: 1\nptr: 5\nname: base\nany: {a: 1}\nlist: [a]\nm: {a: 1, b: 2}\n"+
+		"db: {host: base.db, port: 5432, tags: {x: 1}}\ncfg: {tls: {cert: c1}, inner: {min: 1}}\n")
+	setFile(fsys, "local.yaml", "port: ~\nptr: null\nname: null\nany: !!null\nlist: null\nm: {a: null}\n"+
+		"db: {host: null, max_conns: 9}\ncfg: {tls: null, inner: {min: null, max: 2}}\n")
+	env := map[string]string{"APP_PORT": "null", "APP_PTR": " ~ ", "APP_NAME": "null", "APP_ANY": "--- null",
+		"APP_LIST": "[]", "APP_DB": "{port: null, max_conns: 10}"}
+	flags := newFlags()
+	s := New(WithFiles("base.yaml", "local.yaml"), WithFS(fsys), WithEnvPrefix("APP"), WithLookupEnv(mapEnv(env)),
+		WithFlags(flags), WithLogger(discard))
+	port := s.Define("port", 0, "", Dynamic())
+	ptr := s.Define("ptr", (*int)(nil), "", Dynamic())
+	name := s.Define("name", "", "")
+	anyVar := s.Define("any", any(nil), "")
+	list := s.Define("list", []string(nil), "")
+	m := s.Define("m", map[string]int(nil), "")
+	db := s.Define("db", patchDB{}, "", Dynamic())
+	cfg := s.Define("cfg", mergeCfg{}, "")
+	parseFlags(t, flags, "-port=null", "-list", "null", "-db={max_conns: null}")
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, port, 1, SourceFile, "base.yaml:1:7")
+	wantPatched(t, ptr, new(5), SourceFile, "base.yaml:2:6")
+	wantPatched(t, name, "null", SourceEnv, "$APP_NAME")
+	wantPatched(t, anyVar, any(map[string]any{"a": int64(1)}), SourceFile, "base.yaml:4:6")
+	wantPatched(t, list, []string{}, SourceEnv, "$APP_LIST")
+	wantPatched(t, m, map[string]int{"b": 2}, SourceFile, "local.yaml:6:4")
+	wantPatched(t, db, patchDB{Host: "base.db", Port: 5432, MaxConns: 10, Tags: map[string]int{"x": 1}}, SourceFlag, "-db")
+	wantPatched(t, cfg, mergeCfg{TLS: &mergeTLS{Cert: "c1"}, Inner: mergePool{1, 2}}, SourceFile, "local.yaml:8:6")
+
+	if err := port.Override(t.Context(), 3, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(s, "port", "null", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, port, 1, SourceFile, "base.yaml:1:7")
+	if err := patch(s, "db", "{host: null, port: 6432}", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, db, patchDB{Host: "base.db", Port: 6432, MaxConns: 10, Tags: map[string]int{"x": 1}}, SourceOverride, "admin")
+	if err := patch(s, "ptr", "~", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, ptr, new(5), SourceFile, "base.yaml:2:6")
+	if err := ptr.Override(t.Context(), nil, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, ptr, nil, SourceOverride, "admin")
+	ops := s.Overrides()
+	if want := []OverrideOp{patchOp("db", "{host: null, port: 6432}"), replace("ptr", "null")}; !slices.Equal(ops, want) {
+		t.Fatalf("Overrides() = %+v, want %+v", ops, want)
+	}
+	peer := New(WithLogger(discard))
+	peerPtr := peer.Define("ptr", new(7), "", Dynamic())
+	if err := peer.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Update(t.Context(), "peer:a", func(tx *Tx) error { tx.Apply(ops[1]); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	wantPatched(t, peerPtr, nil, SourceOverride, "peer:a")
 }

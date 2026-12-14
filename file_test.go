@@ -85,9 +85,9 @@ func TestFiles(t *testing.T) {
 
 // TestFilesMerge checks that each file merges onto the files before it,
 // or onto the default. Structs and maps merge at every depth, lists and
-// scalars replace, null deletes a map entry and gives the zero value
-// elsewhere, and an empty value changes nothing. Source and origin are
-// those of the last file that sets the var.
+// scalars replace, null deletes a map entry and sets nothing elsewhere
+// (before, it gave the zero value), as an empty value does. Source and
+// origin are those of the last file that sets the var.
 func TestFilesMerge(t *testing.T) {
 	t.Parallel()
 	const base = "db:\n  host: a\n  port: 1\n  tags: {x: 1}\n  hosts: [h1, h2]\n  tls: {cert: c1, key: k1}\n" +
@@ -134,26 +134,27 @@ func TestFilesMerge(t *testing.T) {
 	})
 	t.Run("null", func(t *testing.T) {
 		t.Parallel()
-		db, m, mp, _ := newSet(t, [2]string{"base.yaml", base},
+		db, m, mp, paths := newSet(t, [2]string{"base.yaml", base},
 			[2]string{"local.yaml", "db:\n  host: null\n  tls: null\n  inner: {min: null}\n  tags: {x: null, d: ~, z: null}\n" +
 				"  pools: {read: {max: null}}\nm: null\nmp: {a: null, b: {min: 3}}\n"})
-		want := mergeCfg{Port: 1, Tags: map[string]int{}, Hosts: []string{"h1", "h2"},
-			Pools: map[string]mergePool{"read": {1, 0}}, Inner: mergePool{0, 2}}
+		want := mergeCfg{Host: "a", Port: 1, Tags: map[string]int{}, Hosts: []string{"h1", "h2"}, TLS: &mergeTLS{Cert: "c1", Key: "k1"},
+			Pools: map[string]mergePool{"read": {1, 2}}, Inner: mergePool{1, 2}}
 		if got := db.Load(); !reflect.DeepEqual(got, want) {
 			t.Errorf("db = %+v, want %+v", got, want)
 		}
-		if got := m.Load(); got != nil {
-			t.Errorf("m = %v, want nil", got)
+		if got, want := m.Load(), map[string]int{"x": 1, "y": 2}; !reflect.DeepEqual(got, want) || m.Info().Origin != paths[0]+":9:4" {
+			t.Errorf("m = %v from %q, want %v from the base file", got, m.Info().Origin, want)
 		}
 		if got, want := mp.Load(), map[string]*mergePool{"b": {3, 0}}; !reflect.DeepEqual(got, want) {
 			t.Errorf("mp = %v, want %v (the entry a deleted, not a nil pointer)", got, want)
 		}
-		// null gives the zero value, and the next file merges onto that,
-		// not onto the default.
+		// null sets nothing, so the next file merges onto the files before.
 		db, _, _, _ = newSet(t, [2]string{"base.yaml", base}, [2]string{"null.yaml", "db: null\n"},
 			[2]string{"local.yaml", "db: {port: 9}\n"})
-		if got := db.Load(); !reflect.DeepEqual(got, mergeCfg{Port: 9}) {
-			t.Errorf("db after null = %+v, want only the port", got)
+		want = mergeCfg{Host: "a", Port: 9, Tags: map[string]int{"d": 0, "x": 1}, Hosts: []string{"h1", "h2"}, TLS: &mergeTLS{Cert: "c1", Key: "k1"},
+			Pools: map[string]mergePool{"read": {1, 2}}, Inner: mergePool{1, 2}}
+		if got := db.Load(); !reflect.DeepEqual(got, want) {
+			t.Errorf("db after null = %+v, want %+v", got, want)
 		}
 	})
 	t.Run("empty", func(t *testing.T) {
@@ -389,6 +390,78 @@ func TestYAMLAliasLimit(t *testing.T) {
 	}
 }
 
+// TestMergeKeys checks that a merge key of YAML 1.1 (a plain <<) fails
+// every read, whatever the policy for unknown keys and wherever it is in
+// a file, with its position and a hint, and fails the text of the other
+// sources too. A quoted '<<' is an ordinary key, which the text of a value
+// quotes so that it reads back. Before, the default policy only warned
+// about an unknown key "<<" and the keys it merged were left out.
+func TestMergeKeys(t *testing.T) {
+	t.Parallel()
+	const hint = "merge keys (<<) are not YAML 1.2; repeat the keys, or split the config into several files"
+	anchored := "defaults: &defaults\n  host: db\n  port: 5432\ndb:\n  <<: *defaults\n  port: 6432\n"
+	for _, policy := range []UnknownKeys{RejectUnknownKeysOnReload, RejectUnknownKeys, WarnUnknownKeys, IgnoreUnknownKeys} {
+		path := writeFile(t, anchored)
+		s := New(WithFiles(path), WithUnknownKeys(policy), WithLogger(discard))
+		host := s.Define("db.host", "localhost", "")
+		s.Define("db.port", 0, "")
+		err := s.Init(t.Context())
+		wantError(t, err, "midflight: "+path+":5:3: "+hint)
+		errs := slices.Collect(Errors(err))
+		if len(errs) != 1 || errs[0].Source != SourceFile || errs[0].Origin != path+":5:3" || errs[0].Key != "" {
+			t.Errorf("policy %v: errors %+v", policy, errs)
+		}
+		if host.Load() != "localhost" {
+			t.Errorf("policy %v: db.host = %q", policy, host.Load())
+		}
+	}
+
+	// In the value of a var, in flow style, tagged !!merge, and in an
+	// unknown key: each is an error. Quoted or tagged !!str, << is a key.
+	type db struct {
+		Host string `yaml:"host"`
+		Port int    `yaml:"port"`
+	}
+	path := writeFile(t, "base: &b {host: h, port: 1}\ndb: {<<: *b, port: 2}\nlimits:\n  '<<': 1\n  nested: {x: [{\"<<\": 2}]}\n"+
+		"  more: {x: [{!!merge <<: {y: 1}}]}\nother:\n  !!str <<: 3\n  <<: {z: 1}\n  <<: {z: 2}\n")
+	s := New(WithFiles(path), WithUnknownKeys(IgnoreUnknownKeys), WithLogger(discard))
+	s.Define("db", db{}, "")
+	s.Define("limits", map[string]any(nil), "")
+	err := s.Init(t.Context())
+	wantError(t, err, path+":2:6: "+hint, path+":6:15: "+hint, path+":9:3: "+hint, path+":10:3: "+hint)
+	if n := len(slices.Collect(Errors(err))); n != 4 {
+		t.Errorf("%d errors: %v", n, err)
+	}
+	path = writeFile(t, "limits:\n  a: 1\n  !!str <<: 3\n")
+	s = New(WithFiles(path), WithLogger(discard))
+	limits := s.Define("limits", map[string]int(nil), "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := limits.Load(); !reflect.DeepEqual(got, map[string]int{"<<": 3, "a": 1}) {
+		t.Errorf("limits = %v", got)
+	}
+	if text := limits.Info().Text; text != `{"<<": 3, a: 1}` {
+		t.Errorf("text %q", text)
+	}
+
+	// A reload fails on a merge key, and keeps the values.
+	replaceFile(t, path, "base: &b {x: 1}\nlimits:\n  <<: *b\n")
+	wantError(t, s.Reload(t.Context()), path+":3:3: "+hint)
+	if got := limits.Load(); !reflect.DeepEqual(got, map[string]int{"<<": 3, "a": 1}) {
+		t.Errorf("limits after a failed reload = %v", got)
+	}
+
+	// The text of a var: the environment, a flag and Tx.Patch.
+	wantSourcesError(t, map[string]int(nil), "{<<: {a: 1}, b: 2}", "merge keys (<<) are not YAML 1.2; repeat the keys")
+	wantSourcesError(t, point{}, "{<<: {x: 1}}", "merge keys (<<) are not YAML 1.2; repeat the keys")
+	wantSourcesError(t, []map[string]int(nil), "[{a: 1}, {<<: {a: 1}}]", "merge keys (<<) are not YAML 1.2")
+	wantSources(t, map[string]int(nil), "{'<<': 1}", map[string]int{"<<": 1})
+	wantSources(t, []string(nil), "[<<]", []string{"<<"})
+	wantSources(t, "", "<<: x", "<<: x")
+	roundTrip(t, map[string]int{"<<": 1, "a": 2})
+}
+
 // TestFailedFirstInit checks that after a failed first Init, Reload and
 // Watch read its files rather than none, and Status reports the failure
 // until one succeeds.
@@ -465,7 +538,7 @@ func TestFailedFirstInitRetry(t *testing.T) {
 	if err := flags.Set("c", "3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Override(4, "deploy"); err != nil {
+	if err := d.Override(t.Context(), 4, "deploy"); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []*Var[int]{a, b, c, d} {

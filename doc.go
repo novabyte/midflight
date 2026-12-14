@@ -49,16 +49,41 @@
 // environment and the flags once. The files are read again by each reload.
 // [Var.Info] and [Set.All] name the source and origin of each value.
 //
+// A null (null, ~ or a node tagged !!null) sets nothing, as an empty
+// variable or a key with no value does, so the source below applies:
+//
+//   - A key of a file whose value is null leaves the var as the files
+//     before it, or the default, give it.
+//   - An environment variable, a flag or a [Tx.Patch] whose whole text is
+//     null gives the var no value. The patch clears the override, as
+//     [Tx.ClearOverride] does. A var read from text as it is, such as a
+//     string, takes the text null as it is.
+//   - A null field of a struct merged onto the value below keeps the value
+//     below, and a null map entry is deleted (see below).
+//
+// So a null never sets a [Required] var. To set a zero value, write it: 0,
+// "", false or []. A struct or a map merges, so {} keeps the value below:
+// write each field, or delete each entry with null. A pointer or an
+// interface that a source sets is set back to nil only by [Var.Override]
+// or [Tx.Override] with nil, or by the replace of [Tx.Apply] that reports
+// such an override.
+//
 // Environment variables, flags and [Tx.Patch] read text the same way, as
-// YAML: 8080 is a number, 5s a duration, [a, b] a list, {x: 1} a mapping.
+// YAML, but for the commas of lists: 8080 is a number, 5s a duration,
+// [a, b] a list, {x: 1} a mapping.
 //
 //   - Strings and [encoding.TextUnmarshaler] types take the text as it is.
-//   - A list of simple values may also be written a, b. Text that starts
-//     with "[" is a YAML list, unless it is invalid YAML, as in
-//     [::1]:7970, [::2]:7970. null is no list (nil).
-//   - The flag of a list may be repeated to add items: -tag a -tag b,c.
-//     The list is nil only if every occurrence is null, so -tag null
-//     -tag [] is the empty list.
+//   - A bool also takes the forms of strconv.ParseBool: 1, 0, t, f, T and
+//     F, as in -debug=1. Files take only the YAML true and false.
+//   - In an environment variable or a patch, a list of simple values may
+//     also be written a, b. Text that starts with "[" is a YAML list,
+//     unless it is invalid YAML, as in [::1]:7970, [::2]:7970. [] is the
+//     empty list.
+//   - The flag of a list takes one item, commas included, unless its text
+//     is a YAML list. It may be repeated to add items: -tag a -tag b,c
+//     -tag [d, e] gives a, "b,c", d and e. An occurrence that is null adds
+//     no item, so the flag sets nothing if every occurrence is null, and
+//     -tag [] gives the empty list.
 //   - A [KeyValues] takes one KEY=VALUE pair per text, or a YAML list.
 //
 // The sources of a struct or a map, or a pointer to one, merge as in a JSON
@@ -69,9 +94,10 @@
 //   - Structs and maps merge at every depth. A [KeyValues] merges its pairs
 //     by key, also across the occurrences of its flag.
 //   - Lists and other values, interfaces included, replace the value below.
-//   - An explicit null deletes a map entry, and gives the zero value
-//     elsewhere. A key with no value (port: with nothing after it) changes
-//     nothing.
+//   - A null deletes a map entry. A null field, or a field with no value
+//     (port: with nothing after it), keeps the value below. A struct that
+//     a list replaces starts from its zero value, so its null fields are
+//     zero.
 //   - When the files change, the environment, the flags and the patches are
 //     read again onto them, so a patch of the port keeps the host of the
 //     files. [Var.Override] replaces the whole value instead.
@@ -101,10 +127,10 @@
 //     been called. Init fails if the flags are not parsed, or if called
 //     twice.
 //   - Until Init, every var has its default. Init warns about each var read
-//     before it, by Load, [Group.Load] (for each field) or In, whose value
-//     it changes. The reads of checks during Init, and of the first call of
-//     a [Set.Observe] observer, do not count. Only [Status].Loaded reports a
-//     missing Init.
+//     before it, by Load, [Group.Load] (for each field), [Ref.Load] or In,
+//     whose value it changes. The reads of checks during Init, and of the
+//     first call of a [Set.Observe] observer, do not count. Only
+//     [Status].Loaded reports a missing Init.
 //   - Flags and overrides given before Init are checked with the checks of
 //     their var, then staged. A later override or clear of a var only
 //     changes what Init applies for it.
@@ -122,7 +148,9 @@
 // Reload and the updaters read everything that Init reads, and apply it as
 // Init does, staged values included. Init and Reload stop when their
 // context is done, even in a hung file read, with an error that wraps
-// ctx.Err(). A cancelled Init is a failed Init.
+// ctx.Err(). A cancelled Init is a failed Init, unless it had applied its
+// values and was waiting for their observers: the values then stay
+// applied, and its error says so (see "Observing changes").
 //
 // # Checks
 //
@@ -152,16 +180,28 @@
 // Each error names the vars that its check read from a source other than
 // the default, with their origins.
 //
+// A Group.Check reads every field of its group, at any depth. For a config
+// tree bound by one [Set.Bind], check each section with the Check of its
+// own group, from [Group.Section]: it reads only that section, so its
+// errors start with the key of the section ("midflight: satori: ..."),
+// and are redacted only if that section has a secret field. Check rules
+// that span sections with Set.Check, reading the fields with [Ref.In].
+//
 //   - Skipping: an update skips a check if no var that it read with In in
 //     its last run, which passed, changes. So a check must be deterministic,
 //     and read what it checks only with In. A check that read no var, or
 //     that failed, runs on every update, and every check runs on the first
 //     successful read.
-//   - Load: [Var.Load] and Group.Load return the running values. A check
-//     that calls them fails the first successful read, if startup takes the
-//     branch that calls them. Later calls go unnoticed and refuse nothing. A
-//     check that needs the running values reads [Set.Snapshot], and the
-//     same vars with In.
+//   - Load: [Var.Load], [Ref.Load] and Group.Load return the running
+//     values, not those of the update. A check that calls them on a var of its Set fails the
+//     update, at Init and in every later run that takes the branch that
+//     calls them, with an error that names the vars it loaded and shows no
+//     value. Only the calls made by the goroutine that runs the check
+//     count: the reads of other goroutines meanwhile, such as the checks
+//     of another Set, are not mistaken for it. A check that needs the
+//     running values reads [Set.Snapshot], and the same vars with In. The
+//     vars of another Set are not part of the update, so a check may Load
+//     them.
 //   - Restart: a reload (Reload, Watch, Signal) also runs every Set check
 //     on the values that a restart would apply: the sources as they are now
 //     (a restart-only var takes its new value), the overrides made before
@@ -172,9 +212,15 @@
 //   - Retry: Watch reads a version of the files that a Set check refused
 //     again when an override is made or cleared, or a file changes.
 //
-// A check that panics fails the update. A check runs while its update holds
-// the lock of the updates, so one that changes values or reloads gets
-// [ErrReentrant]. The errors of checks that read a secret are redacted.
+// A check that panics fails the update. A Set check runs while its update
+// holds the lock of the updates, so one that changes values or reloads gets
+// [ErrReentrant]. The var checks of the values of the files and the
+// environment run while a reload reads them, before it takes that lock:
+// one that reloads gets ErrReentrant, and one that makes an override
+// applies it before the reload. The errors of checks that read a secret with In, or that
+// get a group with a secret field, are redacted, so an admin endpoint may
+// return the error of an override to its client (see "Secrets" for what is
+// not protected).
 //
 // # Reading values
 //
@@ -227,7 +273,10 @@
 //     but must return quickly, as it delays every later update of its Set.
 //
 // [Set.Init] waits until its values are delivered and returns the panics of
-// their observers, so an observer must not wait for Init. [Set.Sync] waits
+// their observers, so an observer must not wait for Init. If the context of
+// Init is done first, Init returns an error that wraps ctx.Err() and says
+// that the config was applied but its observers had not finished; the
+// panics of those observers are then logged, not returned. [Set.Sync] waits
 // for the updates applied before it. While updates wait to be delivered,
 // Sync returns an error that wraps [ErrReentrant] if called on the
 // delivering goroutine or by code that an update runs.
@@ -241,6 +290,13 @@
 // for vars that a Set check ties together. Its [Tx] also reaches vars by
 // key. [Tx.Patch] reads text as the environment does; for a struct or a map,
 // it merges onto the sources below, again whenever the files change.
+//
+// An override waits only for the updates in progress, which run checks but
+// read no file: a reload reads its files before it takes the lock of the
+// updates, so a file read that hangs, as on a stalled network file system,
+// delays no override. Its context bounds that wait: an override whose
+// context is done first applies nothing and returns an error that wraps
+// ctx.Err(), so an admin endpoint may pass the context of its request.
 //
 // Each change has an origin, such as "admin" (see [Info].Origin). It is
 // free text, not authenticated: an application that takes it, or the text
@@ -266,7 +322,8 @@
 //     then.
 //   - A replace carries the whole value as [Info].Text gives it, but with
 //     secrets revealed: a nil map entry is null, and fields that YAML does
-//     not encode (yaml:"-") are left out. [Tx.Apply] reads it onto no value.
+//     not encode (yaml:"-") are left out. [Tx.Apply] reads it onto no
+//     value, so its null, that of a nil value, gives nil.
 //   - The operations of a secret var carry its value. Never log them, and
 //     send them over an encrypted transport only.
 //
@@ -289,14 +346,35 @@
 // is read with the YAML 1.2 core schema, and errors give hints for the
 // usual mistakes:
 //
-//   - yes, no, on and off are strings, and there are no merge keys (<<).
+//   - yes, no, on and off are strings.
+//   - There are no merge keys: a plain << key is an error at every read,
+//     wherever it is and whatever the policy for unknown keys, as it is in
+//     the text of the other sources. Repeat the keys, or split the config
+//     into several files. A quoted '<<' is an ordinary key.
 //   - Kinds are strict: quote text that looks like a number.
 //   - Integers with leading zeros, such as 0644, are refused: write 0o644.
 //
-// A file is found through symbolic links. It must be a regular file (not a
-// pipe or a device) of at most 4 MiB (see [WithMaxFileSize]), and its
-// aliases may expand to four times that. An alias must not copy the value
-// of a secret var. File permissions are not checked.
+// A file is found through symbolic links. It holds at most 4 MiB (see
+// [WithMaxFileSize]), and its aliases may expand to four times that. An
+// alias must not copy the value of a secret var. File permissions are not
+// checked. A file must be a regular file, except at Init: a named pipe or
+// a character device, as in -config <(gen-config) or -config /dev/stdin,
+// is read once, to its end. Later reads keep its content, and [Watch]
+// does not poll it, so its values change only with a restart.
+//
+//   - A named pipe made with mkfifo that no writer has opened yet is read
+//     once a writer opens it, as other programs read one. Init waits for
+//     the writer until its context is done, then fails with the error of
+//     its context, so a pipe that never gets a writer blocks an Init whose
+//     context is never done. The next read waits for a writer again.
+//   - A pipe is opened only once: if Init stops while it reads one, the
+//     read goes on, and the next read waits for it and gets what it gives.
+//     Without a size limit, that read stops with Init instead, and every
+//     later read fails, until a restart.
+//
+// A directory, a socket or another kind of file is an error, and so are
+// pipes and devices in the file system of [WithFS] and the files of
+// [EnvFile].
 //
 // An unknown key names no var nor struct field. [WithUnknownKeys] sets the
 // policy, and the errors wrap [ErrUnknownKey]:
@@ -316,44 +394,73 @@
 //
 // # Config structs
 //
-// [Set.Bind] defines a var for each setting of a plain struct, so that a
-// package can take its settings without importing midflight. It returns a
-// [Group], which reads the struct with [Group.Load] or [Group.In], and the
-// var of one field with [Group.Var].
+// [Set.Bind] defines a var for each setting of a plain struct, at any
+// depth, so that a package can take its settings without importing
+// midflight. It returns a [Group], which reads the struct with
+// [Group.Load] or [Group.In], one field with [Group.Ref], the var of a
+// field given with Field with [Group.Var], and one section, as a Group of
+// its own, with [Group.Section].
 //
+//   - A field whose type is a struct, or a pointer to one, is a section:
+//     Bind binds its fields by the same rules, under its key, and its usage
+//     tag is its heading in the help. A struct that reads itself, such as
+//     time.Time or a type with an UnmarshalText method, a [Redacted] and a
+//     type copied by a [WithClone] function are not sections; neither are
+//     maps, slices and interfaces. The fields of a nil section pointer have
+//     their zero values as defaults.
 //   - A field is a setting if it is given with [Field], with its usage and
 //     options, or if it has a usage tag. Every other exported field needs
 //     [Skip] or the yaml tag "-", so a field added later cannot be left out
-//     unnoticed.
-//   - The key of a field is the prefix, a dot, and the name in its yaml tag
-//     or its Go name in snake case: MaxConns of the prefix db is
-//     db.max_conns. [WithKeyNaming] sets another [KeyNaming].
+//     unnoticed. Field and Skip take a field at any depth, such as
+//     &def.Pool.MaxConns. A section given with Field is one var; one given
+//     with Skip is not a setting.
+//   - The key of a field is the prefix, its sections and its name, joined
+//     by dots, each the name in the yaml tag or the Go name in snake case:
+//     MaxConns in the section Pool of the prefix db is db.pool.max_conns.
+//     [WithKeyNaming] sets another [KeyNaming]. An embedded struct without
+//     a yaml name is inlined, as in the files: its fields have the keys of
+//     fields of the struct that embeds it.
 //   - A field bound from its tag alone has no options, so it is
-//     restart-only, and Group.Var cannot return its var.
-//   - The old keys of an [Alias] given to Field are relative to the prefix,
-//     as its key is.
+//     restart-only. Group.Ref reads it; Group.Var cannot return its var.
+//   - The old keys of an [Alias] given to Field are relative to the
+//     field's section, as its key is.
 //
 // For example:
 //
 //	type Config struct { // in package db
 //		URL     string        `yaml:"url" usage:"database URL"`
 //		Timeout time.Duration `usage:"query timeout"`
+//		Pool    *PoolConfig   `usage:"Connection pool."`
 //		Dialer  Dialer        // set by the program
 //	}
 //
-//	def := db.Config{URL: "postgres://localhost/app", Timeout: 5 * time.Second}
+//	type PoolConfig struct {
+//		MinConns int `usage:"fewest open connections"`
+//		MaxConns int `usage:"most open connections"`
+//	}
+//
+//	def := db.Config{URL: "postgres://localhost/app", Timeout: 5 * time.Second, Pool: &db.PoolConfig{MaxConns: 10}}
 //	dbCfg := cfg.Bind("db", &def,
 //		midflight.Field(&def.URL, "", midflight.NotEmpty()), // the usage of the tag
 //		midflight.Field(&def.Timeout, "", midflight.Positive(), midflight.Dynamic()),
+//		midflight.Field(&def.Pool.MaxConns, "", midflight.Positive()),
 //		midflight.Skip(&def.Dialer),
 //	)
 //	dbCfg.Check(db.Config.Validate) // fields that depend on each other
-//	pool := db.Open(dbCfg.Load)     // Open takes a func() db.Config
+//	dbCfg.Section(def.Pool).Check(db.PoolConfig.Validate) // "midflight: db.pool: ..."
+//	pool := db.Open(dbCfg.Load) // Open takes a func() db.Config
 //
-// The package gets the method value dbCfg.Load, a func() Config with no
-// midflight type, and calls it each time it uses the settings. A struct
-// passed once is a copy, which never sees a later change. [Group.Check] is
-// the way to check fields that depend on each other (see "Checks").
+// This defines db.url, db.timeout, db.pool.min_conns and
+// db.pool.max_conns. The package gets the method value dbCfg.Load, a
+// func() Config with no midflight type, and calls it each time it uses
+// the settings. Each read returns a new struct, sections included, which
+// the caller may change; a struct passed once is a copy, which never sees
+// a later change. [Group.Check] is the way to check fields that depend on
+// each other (see "Checks"). The Check of the group of a section reads
+// only that section, so its errors start with its key and are not
+// redacted for a secret field of another section: check each section of
+// a tree bound whole that way. A check of the Set that compares fields of
+// several sections reads them with Ref.In.
 //
 // A struct may also be one var made by Define. Its checks see the whole
 // struct, and its environment variable and flag take YAML mappings.
@@ -370,6 +477,10 @@
 //
 // A failed reload is logged and keeps the values; it does not stop the
 // updater. A reload in progress stops with the context of its updater.
+// Reloads run one at a time, from the read of their files to the update
+// that applies them, so the newest files win. A reload reads the files
+// before it takes the lock of the updates, so overrides do not wait for
+// it; those made meanwhile apply before it, and it applies over them.
 // Programs may write their own updaters, or serve an admin endpoint (see
 // the handler example).
 //
@@ -396,7 +507,9 @@
 //   - Load, In and observers return the value.
 //   - The operations of [Set.OnOverride] and [Set.Overrides] carry it as
 //     text, for other nodes. Never log them, and send them encrypted.
-//   - A Set check that reads it other than with In must not show it.
+//   - A Set check that reads it through Set.Snapshot, or from another Set,
+//     must not show it in its error. One that reads it with Load fails
+//     with an error that does not show it (see "Checks").
 //   - Only a whole var is secret: a struct with a secret field must be
 //     secret, or hold the field as a Redacted.
 //   - The flag package quotes invalid flag values in its errors.
@@ -453,11 +566,16 @@
 // DeprecatedKeys is logged at Warn when it first appears. The delivering
 // goroutine logs the changes, in order. Without WithLogger, a Set sends its
 // Warn and Error records to [slog.Default], as it is when each record is
-// written, and drops the others.
+// written, and drops the others. A program that builds its logger from its
+// configuration gives it to [Set.SetLogger] after Init: each record goes
+// to the logger of the Set at the time it is written, and SetLogger(nil)
+// brings back the default.
 //
 // # Help and auxiliary commands
 //
-// [Set.PrintDefaults] writes the help of the vars and flags. A command that
+// [Set.PrintDefaults] writes the help of the vars and flags, under the
+// headings of their sections, which show the usage tags of the sections
+// of [Set.Bind]. A command that
 // needs a few settings, such as a health probe, defines them in a small Set
 // of its own that reads the [Set.Files] of the program with
 // [IgnoreUnknownKeys], so that other invalid settings cannot fail it (see

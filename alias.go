@@ -64,12 +64,11 @@ func (st *sourceStatus) recordDeprecated(uses []aliasUse) []aliasUse {
 
 // warnDeprecated logs at Warn each use of an old key in uses (see Alias).
 func (s *Set) warnDeprecated(uses []aliasUse) {
-	l := s.logger()
-	if len(uses) == 0 || !l.Enabled(context.Background(), slog.LevelWarn) {
+	if len(uses) == 0 || !s.logger().Enabled(context.Background(), slog.LevelWarn) {
 		return
 	}
 	for _, u := range uses {
-		l.Warn("midflight: deprecated key", "key", u.key, "old", u.old, "use", u.use, "origin", u.origin)
+		s.logger().Warn("midflight: deprecated key", "key", u.key, "old", u.old, "use", u.use, "origin", u.origin)
 	}
 }
 
@@ -85,11 +84,12 @@ type envRead struct {
 // first one set of its variable NAME, the file that NAME_FILE names (see
 // EnvFile) and the variables of its old keys (see Alias), with the uses of
 // the old keys whose variable is set. An empty variable or file gives
-// nothing. It fails, with an *Error, if the file cannot be read or if NAME
-// and NAME_FILE are both set.
+// nothing, as if it were not set, and so does one whose text is null (see
+// base.nullText). It fails, with an *Error, if the file cannot be read or
+// if NAME and NAME_FILE are both set.
 func (s *Set) envText(ctx context.Context, b *base) (envRead, error) {
 	var r envRead
-	if text, ok := s.getenv(b.env); ok && text != "" {
+	if text, ok := s.getenv(b.env); ok && text != "" && !b.nullText(text) {
 		r = envRead{text: text, origin: "$" + b.env, ok: true}
 	}
 	if b.envFile {
@@ -102,14 +102,14 @@ func (s *Set) envText(ctx context.Context, b *base) (envRead, error) {
 			if err != nil {
 				return r, newError(b.key, SourceEnv, origin, err)
 			}
-			r = envRead{text: text, origin: origin, ok: text != ""}
+			r = envRead{text: text, origin: origin, ok: text != "" && !b.nullText(text)}
 		}
 	}
 	for _, a := range b.aliases {
 		if a.env == "" {
 			continue
 		}
-		if text, ok := s.getenv(a.env); ok && text != "" {
+		if text, ok := s.getenv(a.env); ok && text != "" && !b.nullText(text) {
 			r.uses = append(r.uses, envAliasUse(b, a.env))
 			if !r.ok {
 				r.text, r.origin, r.ok = text, "$"+a.env, true
@@ -122,11 +122,11 @@ func (s *Set) envText(ctx context.Context, b *base) (envRead, error) {
 // readEnvFile returns the content of the file at path, named by the
 // NAME_FILE variable of a var (see EnvFile), without one trailing newline
 // ("\n" or "\r\n"). It reads the file as the files of a Set are (see
-// readFile), in fsys if not nil. Its error names the path, never the
-// content, which may be a secret.
+// readFile), in fsys if not nil, but only a regular file. Its error names
+// the path, never the content, which may be a secret.
 func readEnvFile(ctx context.Context, fsys fs.FS, path string, limit int64) (string, error) {
 	state := fileState{File: File{Path: path}}
-	data, err := readFile(ctx, fsys, &state, limit)
+	data, err := readFile(ctx, fsys, &state, limit, false)
 	if err != nil {
 		if e, ok := err.(*Error); ok {
 			err = e.Err

@@ -64,6 +64,34 @@ func TestEncoderLongAliasKey(t *testing.T) {
 	}
 }
 
+// TestEncoderMergeKey checks that a string key << is quoted unless it is
+// tagged or its token asks for the plain style, so that a YAML 1.1 reader,
+// or Midflight, does not take it for a merge key. A value << stays plain.
+func TestEncoderMergeKey(t *testing.T) {
+	requireDecoder(t)
+	tests := []struct {
+		opts []Options
+		toks []Token
+		want string
+	}{
+		{nil, []Token{BeginMapping, String("<<"), String("<<"), EndMapping}, "\"<<\": <<\n"},
+		{[]Options{FlowStyle(true)}, []Token{BeginMapping, String("<<"), Int(1), EndMapping}, "{\"<<\": 1}\n"},
+		{nil, []Token{BeginSequence, BeginMapping, String("<<"), Int(1), EndMapping, EndSequence}, "- \"<<\": 1\n"},
+		{nil, []Token{BeginMapping, String("<<").WithStyle(StylePlain), Int(1), EndMapping}, "<<: 1\n"},
+		{nil, []Token{BeginMapping, String("<<").WithStyle(StyleSingleQuoted), Int(1), EndMapping}, "'<<': 1\n"},
+		{nil, []Token{BeginMapping, String("<<").WithTag(TagStr), Int(1), EndMapping}, "!!str <<: 1\n"},
+		{nil, []Token{BeginMapping, String("<<<"), Int(1), EndMapping}, "<<<: 1\n"},
+	}
+	for _, tt := range tests {
+		if out := checkRoundTrip(t, tt.opts, tt.toks...); out != tt.want {
+			t.Errorf("%v: output %q, want %q", tt.toks, out, tt.want)
+		}
+	}
+	if plainKey("<<") {
+		t.Error("plainKey(\"<<\") = true")
+	}
+}
+
 // TestEncoderLongEmptyKey checks that the space written between an empty
 // key's properties and ":" counts towards the implicit key limit.
 func TestEncoderLongEmptyKey(t *testing.T) {

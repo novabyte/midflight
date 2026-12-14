@@ -196,7 +196,7 @@ func TestRedactedSources(t *testing.T) {
 	if c.URL != "postgres://db/app" || c.Password.Reveal() != "s3cret-file" || c.Pin.Reveal() != 5678 || c.Token.Reveal() != "s3cret-env" {
 		t.Errorf("config %#v: %q %d %q", c, c.Password.Reveal(), c.Pin.Reveal(), c.Token.Reveal())
 	}
-	if err := token.Override(Redact("s3cret-override"), "admin"); err != nil {
+	if err := token.Override(t.Context(), Redact("s3cret-override"), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := token.Load().Reveal(); got != "s3cret-override" {
@@ -270,7 +270,7 @@ func TestRedactedTextSources(t *testing.T) {
 	var def lists
 	g := s.Bind("l", &def)
 	if err := flags.Parse([]string{"-tags", "a,b", "-tags", "[c]", "-env", "B=2", "-env", "[C=3]", "-debug", "-ptr", "",
-		"-l.tags", "a", "-l.tags", "b, c", "-l.env", "A=1", "-l.env", "B=2,3"}); err != nil {
+		"-l.tags", "a", "-l.tags", "[b, c]", "-l.tags", "d, e", "-l.env", "A=1", "-l.env", "B=2,3"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Init(t.Context()); err != nil {
@@ -279,7 +279,7 @@ func TestRedactedTextSources(t *testing.T) {
 	if got := keys.Load().Reveal(); !slices.Equal(got, []string{"a", "b"}) {
 		t.Errorf("keys = %q", got)
 	}
-	if got := tags.Load().Reveal(); !slices.Equal(got, []string{"a", "b", "c"}) {
+	if got := tags.Load().Reveal(); !slices.Equal(got, []string{"a,b", "c"}) { // one item per occurrence
 		t.Errorf("tags = %q", got)
 	}
 	if got := pairs.Load().Reveal(); !reflect.DeepEqual(got, KeyValues{"A": "1,2", "B": "2", "C": "3"}) { // pairs merge
@@ -288,7 +288,7 @@ func TestRedactedTextSources(t *testing.T) {
 	if !on.Load().Reveal() || !debug.Load().Reveal() || ptr.Load().Reveal() != nil {
 		t.Errorf("on, debug, ptr = %v %v %v", on.Load().Reveal(), debug.Load().Reveal(), ptr.Load().Reveal())
 	}
-	if l := g.Load(); !slices.Equal(l.Tags.Reveal(), []string{"a", "b", "c"}) || !reflect.DeepEqual(l.Env.Reveal(), KeyValues{"A": "1", "B": "2,3"}) {
+	if l := g.Load(); !slices.Equal(l.Tags.Reveal(), []string{"a", "b", "c", "d, e"}) || !reflect.DeepEqual(l.Env.Reveal(), KeyValues{"A": "1", "B": "2,3"}) {
 		t.Errorf("group = %q %v", l.Tags.Reveal(), l.Env.Reveal())
 	}
 	if err := patch(s, "env", "s3cret", ""); err == nil || !strings.Contains(err.Error(), "invalid value for env (redacted)") {
@@ -305,7 +305,7 @@ func TestRedactedTextSources(t *testing.T) {
 		}
 	}
 	// The pairs of a KeyValues are checked.
-	if err := pairs.Override(Redact(KeyValues{"=": "x"}), ""); err == nil {
+	if err := pairs.Override(t.Context(), Redact(KeyValues{"=": "x"}), ""); err == nil {
 		t.Error("no error for an invalid key")
 	}
 }
@@ -361,12 +361,20 @@ func TestRedactedMerge(t *testing.T) {
 	if got, want := cr.Load().Reveal(), (creds{User: "other", Password: "s3cret-base", Port: 5433}); got != want {
 		t.Errorf("creds = %+v, want %+v", got, want)
 	}
-	// An explicit null gives the zero value.
+	// An explicit null gives no value: the base file applies again, as
+	// does a null field. Before, a null gave the zero value.
 	replaceFile(t, local, "creds: null\ng: {creds: {port: 5}, keys: {b: y}}\n")
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := cr.Load().Reveal(), (creds{Port: 5433}); got != want {
+	if got, want := cr.Load().Reveal(), (creds{User: "app", Password: "s3cret-base", Port: 5433}); got != want {
+		t.Errorf("creds = %+v, want %+v", got, want)
+	}
+	replaceFile(t, local, "creds: {user: null, password: other}\ng: {creds: {port: 5}, keys: {b: y}}\n")
+	if err := s.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cr.Load().Reveal(), (creds{User: "app", Password: "other", Port: 5433}); got != want {
 		t.Errorf("creds = %+v, want %+v", got, want)
 	}
 }
@@ -402,7 +410,7 @@ func TestRedactedNoChange(t *testing.T) {
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := token.Override(Redact("s3cret"), "admin"); err != nil { // a change of source only
+	if err := token.Override(t.Context(), Redact("s3cret"), "admin"); err != nil { // a change of source only
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -448,7 +456,7 @@ func TestRedactedCopy(t *testing.T) {
 		t.Errorf("keys = %q", got)
 	}
 	v := []string{"c"}
-	if err := keys.Override(Redact(v), ""); err != nil {
+	if err := keys.Override(t.Context(), Redact(v), ""); err != nil {
 		t.Fatal(err)
 	}
 	v[0] = "changed"
@@ -499,19 +507,19 @@ func TestRedactedChecks(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	err := panicky.Override(Redact("s3cret-panic"), "admin")
+	err := panicky.Override(t.Context(), Redact("s3cret-panic"), "admin")
 	if p, ok := errors.AsType[*PanicError](err); !ok || p.Value != "(redacted, as panicky is secret)" || strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("error %v", err)
 	}
-	for _, err := range []error{token.Override(Redact("s3cret-bad"), ""), patch(s, "token", "s3cret-bad", ""), opt.Override(Redact("s3cret-bad"), "")} {
+	for _, err := range []error{token.Override(t.Context(), Redact("s3cret-bad"), ""), patch(s, "token", "s3cret-bad", ""), opt.Override(t.Context(), Redact("s3cret-bad"), "")} {
 		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "(redacted)") {
 			t.Errorf("error %v", err)
 		}
 	}
-	if err := token.Override(Redact(""), ""); err == nil {
+	if err := token.Override(t.Context(), Redact(""), ""); err == nil {
 		t.Error("no error for an empty token")
 	}
-	if err := opt.Override(Redact(""), ""); err != nil {
+	if err := opt.Override(t.Context(), Redact(""), ""); err != nil {
 		t.Errorf("OrZero: %v", err)
 	}
 

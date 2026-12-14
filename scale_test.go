@@ -49,7 +49,7 @@ func BenchmarkOverrideSnapshot(b *testing.B) {
 			i := 0
 			for b.Loop() {
 				i++
-				if err := v.Override(i, "admin"); err != nil {
+				if err := v.Override(b.Context(), i, "admin"); err != nil {
 					b.Fatal(err)
 				}
 				if v.In(s.Snapshot()) != i {
@@ -87,7 +87,7 @@ func BenchmarkOverrideCheck(b *testing.B) {
 				i := 0
 				for b.Loop() {
 					i++
-					if err := v.Override(i, "admin"); err != nil {
+					if err := v.Override(b.Context(), i, "admin"); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -123,7 +123,7 @@ func BenchmarkOverrideReaders(b *testing.B) {
 			for b.Loop() {
 				i++
 				start := time.Now()
-				if err := v.Override(i, "admin"); err != nil {
+				if err := v.Override(b.Context(), i, "admin"); err != nil {
 					b.Fatal(err)
 				}
 				times = append(times, time.Since(start))

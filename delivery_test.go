@@ -35,7 +35,7 @@ func TestSync(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		syncSet(t, s)
@@ -65,11 +65,11 @@ func TestSync(t *testing.T) {
 					<-release
 				}
 			})
-			if err := a.Override(1, "admin"); err != nil { // returns while the observer runs
+			if err := a.Override(t.Context(), 1, "admin"); err != nil { // returns while the observer runs
 				t.Fatal(err)
 			}
 			<-entered
-			if err := a.Override(2, "admin"); err != nil {
+			if err := a.Override(t.Context(), 2, "admin"); err != nil {
 				t.Fatal(err)
 			}
 			synced := make(chan error, 1)
@@ -103,7 +103,7 @@ func TestSync(t *testing.T) {
 					<-release
 				}
 			})
-			if err := a.Override(1, "admin"); err != nil {
+			if err := a.Override(t.Context(), 1, "admin"); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -141,7 +141,7 @@ func TestSync(t *testing.T) {
 			wg.Go(func() {
 				for i := range 50 {
 					op := delivered{strconv.Itoa(w), OverrideOp{Key: "a", Text: strconv.Itoa(w*1000 + i)}}
-					if err := a.Override(w*1000+i, op.origin); err != nil {
+					if err := a.Override(context.Background(), w*1000+i, op.origin); err != nil {
 						t.Error(err)
 						return
 					}
@@ -212,7 +212,7 @@ func TestDeliveryOrder(t *testing.T) {
 				if i%2 == 1 {
 					v = b
 				}
-				if err := v.Override(w*1000+i, "w"+strconv.Itoa(w)); err != nil {
+				if err := v.Override(context.Background(), w*1000+i, "w"+strconv.Itoa(w)); err != nil {
 					t.Error(err)
 				}
 			}
@@ -264,7 +264,7 @@ func TestDeliveryOrder(t *testing.T) {
 	}
 	// The OnOverride functions of an update run before its observers.
 	events = nil
-	if err := a.Override(-1, "admin"); err != nil {
+	if err := a.Override(t.Context(), -1, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -291,7 +291,7 @@ func TestObserverMakesUpdate(t *testing.T) {
 				return
 			}
 			events = append(events, fmt.Sprintf("a=%d begins", c.Value))
-			if err := b.Override(c.Value*10, "observer"); err != nil {
+			if err := b.Override(context.Background(), c.Value*10, "observer"); err != nil {
 				t.Error(err)
 			}
 			events = append(events, fmt.Sprintf("a=%d ends", c.Value))
@@ -301,7 +301,7 @@ func TestObserverMakesUpdate(t *testing.T) {
 				events = append(events, fmt.Sprintf("b=%s reported", ops[0].Text))
 			}
 		})
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -332,10 +332,10 @@ func TestDeliveryGoroutine(t *testing.T) {
 					when, s.draining, s.enqueued, s.delivered, len(s.queue), enqueued)
 			}
 		}
-		if err := a.Override(1, "deploy"); err != nil {
+		if err := a.Override(t.Context(), 1, "deploy"); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.ClearOverride("deploy"); err != nil {
+		if err := a.ClearOverride(t.Context(), "deploy"); err != nil {
 			t.Fatal(err)
 		}
 		idle("staged", 0)
@@ -346,12 +346,12 @@ func TestDeliveryGoroutine(t *testing.T) {
 		if err := s.Reload(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.ClearOverride("admin"); err != nil {
+		if err := a.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
 		idle("no change", 0)
 		for i := range 3 {
-			if err := a.Override(i+1, "admin"); err != nil {
+			if err := a.Override(t.Context(), i+1, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -407,7 +407,7 @@ func TestDeliveryMerges(t *testing.T) {
 		}, a, b)
 		events = nil // the first calls
 
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		<-entered
@@ -417,7 +417,7 @@ func TestDeliveryMerges(t *testing.T) {
 			for i := 1; i <= perRound; i++ {
 				v := round*10 + i
 				for _, f := range []*Var[int]{a, b} {
-					if err := f.Override(v, "admin"); err != nil {
+					if err := f.Override(t.Context(), v, "admin"); err != nil {
 						t.Fatal(err)
 					}
 					wantChanges = append(wantChanges, fmt.Sprintf("%s=%d", f.Key(), v))
@@ -491,7 +491,7 @@ func TestInitDeliveredAlone(t *testing.T) {
 		go func() { done <- s.Init(t.Context()) }()
 		<-entered
 		for v := 2; v <= 3; v++ { // applied, as Init has already read the sources
-			if err := a.Override(v, "admin"); err != nil {
+			if err := a.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -541,19 +541,19 @@ func TestSyncMerged(t *testing.T) {
 				<-release
 			}
 		})
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		<-entered
 		for v := 2; v <= 3; v++ {
-			if err := a.Override(v, "admin"); err != nil {
+			if err := a.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}
 		synced := make(chan error, 1)
 		go func() { synced <- s.Sync(context.Background()) }()
 		synctest.Wait()
-		if err := a.Override(4, "admin"); err != nil { // after Sync is called, delivered with 2 and 3
+		if err := a.Override(t.Context(), 4, "admin"); err != nil { // after Sync is called, delivered with 2 and 3
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -598,7 +598,7 @@ func TestSlowObserver(t *testing.T) {
 		})
 		const updates = 100
 		for v := 1; v <= updates; v++ { // one per millisecond
-			if err := a.Override(v, "admin"); err != nil {
+			if err := a.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(time.Millisecond)
@@ -663,7 +663,7 @@ func TestDeliveryFormatsNothing(t *testing.T) {
 		}
 		values := []int{1000*i + 1, 1000*i + 2} // unique to this case
 		for _, n := range values {
-			if err := v.Override(countedText{n}, "admin"); err != nil {
+			if err := v.Override(t.Context(), countedText{n}, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}

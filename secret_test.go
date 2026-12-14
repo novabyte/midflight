@@ -48,7 +48,7 @@ func TestSetCheckSecretRead(t *testing.T) {
 	t.Run("Load at startup", func(t *testing.T) {
 		t.Parallel()
 		s, n := newSet(func(_ *Set, token *Var[string], _ *Snapshot) string { return token.Load() })
-		if err := n.Override(5, "admin"); err != nil { // staged, checked by Init
+		if err := n.Override(t.Context(), 5, "admin"); err != nil { // staged, checked by Init
 			t.Fatal(err)
 		}
 		err := s.Init(t.Context())
@@ -95,13 +95,13 @@ func TestSetCheckSecretRead(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		err := pass.Override("s3cret-app", "")
+		err := pass.Override(t.Context(), "s3cret-app", "")
 		if err == nil || err.Error() != `midflight: check failed (redacted, as it read the secret db.password) (read db.password from override "")` {
 			t.Errorf("Override password: %v", err)
 		}
 		// The first check reads the secret but passes, so the error of the
 		// second one is shown.
-		err = user.Override("root", "")
+		err = user.Override(t.Context(), "root", "")
 		if err == nil || err.Error() != `midflight: user "root" not allowed (read db.user from override "")` {
 			t.Errorf("Override user: %v", err)
 		}
@@ -193,13 +193,13 @@ func TestSecretChecks(t *testing.T) {
 	t.Setenv("P_PIN", "")
 	s, pin := newSet()
 	errs = append(errs, s.Init(t.Context()))
-	errs = append(errs, patch(s, "pin", "123456", ""), pin.Override(123456, ""))
+	errs = append(errs, patch(s, "pin", "123456", ""), pin.Override(t.Context(), 123456, ""))
 	for _, err := range errs {
 		if err == nil || strings.Contains(withoutPath(err.Error(), path), "123456") || !strings.Contains(err.Error(), "invalid value for pin (redacted)") {
 			t.Errorf("error %v", err)
 		}
 	}
-	pin.Override(4242, "")
+	pin.Override(t.Context(), 4242, "")
 	for _, got := range []string{fmt.Sprint(pin), fmt.Sprintf("%v %+v %s %#v", pin, pin, pin, pin), logs.String()} {
 		if got = withoutPath(got, path); strings.Contains(got, "4242") || strings.Contains(got, "123456") {
 			t.Errorf("secret shown: %s", got)
@@ -238,9 +238,9 @@ func TestSecretPanics(t *testing.T) {
 		err  error
 		want string
 	}{
-		{token.Override("s3cret-1", "admin"), "midflight: token: panic: (redacted, as token is secret)"},
+		{token.Override(t.Context(), "s3cret-1", "admin"), "midflight: token: panic: (redacted, as token is secret)"},
 		{patch(s, "token", "s3cret-2", "admin"), "midflight: token: panic: (redacted, as token is secret)"},
-		{key.Override("s3cret-3", "admin"), `midflight: panic: (redacted, as the check read the secret key) (read key from override "admin")`},
+		{key.Override(t.Context(), "s3cret-3", "admin"), `midflight: panic: (redacted, as the check read the secret key) (read key from override "admin")`},
 	} {
 		if tt.err == nil || tt.err.Error() != tt.want {
 			t.Errorf("error %v, want %s", tt.err, tt.want)
@@ -249,7 +249,7 @@ func TestSecretPanics(t *testing.T) {
 			t.Errorf("panic %+v, want one without a stack", p)
 		}
 	}
-	if err := token.Override("s3cret", "admin"); err != nil {
+	if err := token.Override(t.Context(), "s3cret", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -282,7 +282,7 @@ func TestSecretOverrideOps(t *testing.T) {
 	var calls opCalls
 	s.OnOverride(context.Background(), calls.record)
 	s.OnOverride(context.Background(), func(_ string, ops []OverrideOp) { panic(fmt.Sprintf("bad %+v", ops)) })
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(n, 1)
 		tx.Override(token, "s3cret-1")
 		tx.Patch("pass", "s3cret-2")

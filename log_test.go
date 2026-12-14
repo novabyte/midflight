@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -95,10 +97,10 @@ func TestHiddenValueLogged(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override(5, "admin"); err != nil {
+	if err := a.Override(t.Context(), 5, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := token.Override("y", "admin"); err != nil {
+	if err := token.Override(t.Context(), "y", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	replaceFile(t, path, "a: 2\nb: 2\ntoken: z\n")
@@ -145,11 +147,11 @@ func TestChangeLogs(t *testing.T) {
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	a.Override(1, "")
-	a.Override(1, "")
-	a.Override(2, "peer:b")
-	a.Override(2, "admin")
-	a.ClearOverride("admin")
+	a.Override(t.Context(), 1, "")
+	a.Override(t.Context(), 1, "")
+	a.Override(t.Context(), 2, "peer:b")
+	a.Override(t.Context(), 2, "admin")
+	a.ClearOverride(t.Context(), "admin")
 	syncSet(t, s)
 	want := `level=INFO msg="midflight: config loaded" files=1 vars=1 changes=1 default=0 file=1 env=0 flag=0 override=0
 level=INFO msg="midflight: value changed" key=a value=1 source=override origin=""
@@ -308,11 +310,11 @@ func TestPanicLogs(t *testing.T) {
 			panic("observer bug")
 		}
 	})
-	if err := a.Override(2, "admin"); err != nil {
+	if err := a.Override(t.Context(), 2, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s) // else the observer may get only the value of the clear
-	if err := a.ClearOverride("admin"); err != nil {
+	if err := a.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -369,10 +371,10 @@ func TestMarshalPanics(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override("bug", "admin"); err != nil {
+	if err := a.Override(t.Context(), "bug", "admin"); err != nil {
 		t.Fatalf("Override: %v", err)
 	}
-	if err := b.Override("x", "admin"); err != nil {
+	if err := b.Override(t.Context(), "x", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	replaceFile(t, path, "a: ok\nb: bug\nc: bug\n")
@@ -450,7 +452,7 @@ func TestDefaultLogger(t *testing.T) {
 			t.Fatal(err)
 		}
 		syncSet(t, s)
-		if err := limit.Override(3, "admin"); err != nil {
+		if err := limit.Override(context.Background(), 3, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		syncSet(t, s)
@@ -569,7 +571,7 @@ func TestTrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Observe(context.Background(), func(Change[int]) {})
-	if err := token.Override("s3cret-override", "admin"); err != nil {
+	if err := token.Override(t.Context(), "s3cret-override", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s) // the records of its delivery too
@@ -605,3 +607,130 @@ func TestTrace(t *testing.T) {
 		t.Errorf("logs without trace:\n%s", out)
 	}
 }
+
+// TestSetLogger checks that SetLogger sends the records written after it
+// returns to the new logger, also those of a change applied before but
+// delivered after, and that SetLogger(nil) brings back the logger of a Set
+// without WithLogger, which drops Info records and sends Warn and Error
+// ones to slog.Default (here the withLogDest destination).
+func TestSetLogger(t *testing.T) {
+	t.Parallel()
+	var first, second, third, dest syncBuffer
+	s := New(WithLogger(textLogger(&first, false)), withLogDest(slog.NewTextHandler(&dest, nil)))
+	v := s.Define("v", 0, "", Dynamic())
+	block, release := make(chan struct{}), make(chan struct{})
+	v.Observe(context.Background(), func(c Change[int]) {
+		switch c.Value {
+		case 4:
+			panic("observer bug")
+		case 5:
+			close(block)
+			<-release
+		}
+	})
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	set := func(n int) {
+		t.Helper()
+		if err := v.Override(context.Background(), n, "admin"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := func(n int) string { return `msg="midflight: value changed" key=v value=` + strconv.Itoa(n) + " " }
+	set(1)
+	syncSet(t, s)
+	s.SetLogger(textLogger(&second, false))
+	set(2)
+	syncSet(t, s)
+	if !strings.Contains(first.String(), changed(1)) || strings.Contains(first.String(), changed(2)) || !strings.Contains(second.String(), changed(2)) {
+		t.Errorf("after SetLogger: first logger\n%s\nsecond logger\n%s", first.String(), second.String())
+	}
+
+	// The change to 6 is applied while the delivery of 5 waits, and
+	// delivered after SetLogger.
+	set(5)
+	<-block
+	set(6)
+	s.SetLogger(textLogger(&third, false))
+	close(release)
+	syncSet(t, s)
+	if !strings.Contains(second.String(), changed(5)) || strings.Contains(second.String(), changed(6)) || !strings.Contains(third.String(), changed(6)) {
+		t.Errorf("a change delivered after SetLogger: second logger\n%s\nthird logger\n%s", second.String(), third.String())
+	}
+
+	s.SetLogger(nil)
+	set(3)
+	set(4)
+	syncSet(t, s)
+	if strings.Contains(third.String(), changed(3)) || strings.Contains(dest.String(), changed(3)) {
+		t.Errorf("after SetLogger(nil), an Info record was written: third logger\n%s\ndefault\n%s", third.String(), dest.String())
+	}
+	if !strings.Contains(dest.String(), `level=ERROR msg="midflight: observer panicked, values applied"`) {
+		t.Errorf("after SetLogger(nil), the default destination has no Error record:\n%s", dest.String())
+	}
+}
+
+// TestSetLoggerConcurrent swaps the logger of a Set, from other goroutines,
+// from an observer and from a Set check, while updates are applied and
+// delivered, so that the race detector sees any unsynchronized access.
+// Once the swaps stop, the records go to the last logger.
+func TestSetLoggerConcurrent(t *testing.T) {
+	t.Parallel()
+	var a, b, last countHandler
+	loggers := []*slog.Logger{slog.New(&a), slog.New(&b), nil}
+	s := New(WithLogger(slog.New(&a)))
+	v := s.Define("v", 0, "", Dynamic())
+	var swaps atomic.Int64
+	swap := func() { s.SetLogger(loggers[swaps.Add(1)%int64(len(loggers))]) }
+	s.Check(func(snap *Snapshot) error {
+		if v.In(snap)%7 == 0 {
+			swap()
+		}
+		return nil
+	})
+	v.Observe(context.Background(), func(c Change[int]) {
+		if c.Value%5 == 0 {
+			swap()
+		}
+	})
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Go(func() {
+			for i := range 200 {
+				if g == 0 {
+					swap()
+					continue
+				}
+				if err := v.Override(context.Background(), g*1000+i, "admin"); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	syncSet(t, s)
+	s.SetLogger(slog.New(&last))
+	if err := v.Override(t.Context(), -1, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	syncSet(t, s)
+	if last.n.Load() != 1 || a.n.Load()+b.n.Load() == 0 {
+		t.Errorf("records: %d to the last logger, want 1; %d to the others, want some", last.n.Load(), a.n.Load()+b.n.Load())
+	}
+}
+
+// countHandler is a slog.Handler that counts the Info and higher records
+// it gets.
+type countHandler struct{ n atomic.Int64 }
+
+func (h *countHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelInfo
+}
+func (h *countHandler) Handle(context.Context, slog.Record) error { h.n.Add(1); return nil }
+func (h *countHandler) WithAttrs([]slog.Attr) slog.Handler        { return h }
+func (h *countHandler) WithGroup(string) slog.Handler             { return h }

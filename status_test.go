@@ -66,17 +66,17 @@ func TestStatus(t *testing.T) {
 		wantValue(t, a, 1, SourceFile)
 
 		// Overrides do not change the status, not even LastRead.
-		if err := a.Override(9, ""); err == nil {
+		if err := a.Override(t.Context(), 9, ""); err == nil {
 			t.Error("override accepted")
 		}
 		if got := s.Status(); !reflect.DeepEqual(got, st) {
 			t.Errorf("after a refused override: %+v, want %+v", got, st)
 		}
 		time.Sleep(time.Second)
-		if err := a.Override(3, "admin"); err != nil {
+		if err := a.Override(t.Context(), 3, "admin"); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.ClearOverride("admin"); err != nil {
+		if err := a.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
 		if got := s.Status(); !reflect.DeepEqual(got, st) {

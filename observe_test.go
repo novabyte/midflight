@@ -36,17 +36,17 @@ func TestObserve(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	a.Override(1, "") // same value, other source: no call
-	a.Override(2, "")
+	a.Override(t.Context(), 1, "") // same value, other source: no call
+	a.Override(t.Context(), 2, "")
 	syncSet(t, s) // else the call with 2 may fold into the next one
-	a.ClearOverride("admin")
+	a.ClearOverride(t.Context(), "admin")
 	if err := s.Reload(t.Context()); err != nil { // nothing changed
 		t.Fatal(err)
 	}
 	syncSet(t, s)
 	stop()
 	stop()
-	a.Override(3, "")
+	a.Override(t.Context(), 3, "")
 	syncSet(t, s)
 	if want := []int{0, 1, 2, 1}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -63,7 +63,7 @@ func TestObserve(t *testing.T) {
 	if want := []string{"x:3", "y:3"}; !slices.Equal(seen, want) {
 		t.Errorf("seen %v, want %v", seen, want)
 	}
-	a.ClearOverride("admin")
+	a.ClearOverride(t.Context(), "admin")
 	syncSet(t, s)
 	if want := []string{"x:3", "y:3"}; !slices.Equal(seen, want) {
 		t.Errorf("seen %v, want %v", seen, want)
@@ -83,17 +83,17 @@ func TestObserveSources(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override(2, "peer:b"); err != nil {
+	if err := a.Override(t.Context(), 2, "peer:b"); err != nil {
 		t.Fatal(err)
 	}
 	// Each change gets its own call, not folded.
 	syncSet(t, s)
-	a.Override(2, "peer:c") // same value: only the origin changes, no call
+	a.Override(t.Context(), 2, "peer:c") // same value: only the origin changes, no call
 	if got := infoOf(s, "a").Origin; got != "peer:c" {
 		t.Errorf("origin = %q, want peer:c", got)
 	}
-	wantError(t, a.Override(11, "peer:b"), "midflight: a: 11 is not between 0 and 10")
-	a.Override(3, "admin")
+	wantError(t, a.Override(t.Context(), 11, "peer:b"), "midflight: a: 11 is not between 0 and 10")
+	a.Override(t.Context(), 3, "admin")
 	syncSet(t, s)
 	if got, want := a.Info(), (Info{Key: "a", Value: 3, Text: "3", Source: SourceOverride, Origin: "admin", Dynamic: true}); got != want {
 		t.Errorf("Info() = %+v, want %+v", got, want)
@@ -105,10 +105,10 @@ func TestObserveSources(t *testing.T) {
 	wantError(t, patch(s, "a", "x", "peer:d"), "midflight: a: ")
 	wantError(t, patch(s, "a", "11", "peer:d"), "midflight: a: 11 is not between 0 and 10")
 	wantError(t, patch(s, "nope", "1", "peer:d"), `midflight: unknown key "nope"`)
-	a.ClearOverride("admin")
+	a.ClearOverride(t.Context(), "admin")
 	syncSet(t, s)
 	stop()
-	a.Override(5, "peer:e")
+	a.Override(t.Context(), 5, "peer:e")
 	syncSet(t, s)
 	file := path + ":1:4"
 	want := []Change[int]{
@@ -142,14 +142,14 @@ func TestObserveProvenance(t *testing.T) {
 	a.Observe(context.Background(), func(Change[int]) { values++ })
 	s.Observe(context.Background(), func(*Snapshot) { batches++ })
 	s.OnOverride(context.Background(), ops.record)
-	if err := a.Override(10, "admin"); err != nil {
+	if err := a.Override(t.Context(), 10, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, a, 10, SourceOverride)
 	if got := a.Info().Origin; got != "admin" {
 		t.Errorf("origin %q, want admin", got)
 	}
-	if err := a.ClearOverride("ops"); err != nil {
+	if err := a.ClearOverride(t.Context(), "ops"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, a, 10, SourceDefault)
@@ -190,11 +190,11 @@ func TestObservePrevious(t *testing.T) {
 	a.Observe(context.Background(), func(c Change[int]) {
 		got = append(got, [2]int{c.Previous, c.Value})
 		if c.Value == 1 {
-			a.Override(2, "") // folded into the next call
-			a.Override(3, "")
+			a.Override(context.Background(), 2, "") // folded into the next call
+			a.Override(context.Background(), 3, "")
 		}
 	})
-	a.Override(1, "")
+	a.Override(t.Context(), 1, "")
 	syncSet(t, s)
 	if want := [][2]int{{0, 0}, {0, 1}, {1, 3}}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -224,8 +224,8 @@ func TestObserveConsistent(t *testing.T) {
 		wg.Go(func() {
 			for i := range 200 {
 				v := w*1000 + i + 1
-				a.Override(v, strconv.Itoa(v))
-				a.Override(v, "again:"+strconv.Itoa(v))
+				a.Override(context.Background(), v, strconv.Itoa(v))
+				a.Override(context.Background(), v, "again:"+strconv.Itoa(v))
 			}
 		})
 	}
@@ -258,16 +258,16 @@ func TestObserveReentrant(t *testing.T) {
 		}
 		got = append(got, c.Value)
 		if c.Value > 0 && c.Value < 3 {
-			a.Override(c.Value+1, "")
+			a.Override(context.Background(), c.Value+1, "")
 		}
-		b.Override(c.Value*10, "") // and another var
+		b.Override(context.Background(), c.Value*10, "") // and another var
 	})
 	var bs []int
 	b.Observe(context.Background(), func(c Change[int]) {
 		bs = append(bs, c.Value)
 		b.Observe(context.Background(), func(Change[int]) {}) // Observe within an observer
 	})
-	a.Override(1, "")
+	a.Override(t.Context(), 1, "")
 	syncSet(t, s)
 	if want := []int{0, 1, 2, 3}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -315,7 +315,7 @@ func TestObserveConcurrent(t *testing.T) {
 	for w := range writers {
 		wg.Go(func() {
 			for i := range n {
-				a.Override(w*1000+i+1, "")
+				a.Override(context.Background(), w*1000+i+1, "")
 			}
 		})
 	}
@@ -344,10 +344,10 @@ func TestObserveStopWithin(t *testing.T) {
 		got = append(got, c.Value)
 		if c.Value == 1 {
 			stop()
-			a.Override(2, "") // stopped: not delivered
+			a.Override(context.Background(), 2, "") // stopped: not delivered
 		}
 	})
-	a.Override(1, "")
+	a.Override(t.Context(), 1, "")
 	syncSet(t, s)
 	if want := []int{0, 1}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -387,7 +387,7 @@ func TestConcurrentLoadReload(t *testing.T) {
 			if err := s.Reload(t.Context()); err != nil {
 				t.Error(err)
 			}
-			a.Override(i, "")
+			a.Override(context.Background(), i, "")
 			clearKey(s, "a", "admin")
 		})
 	}
@@ -437,11 +437,11 @@ func TestSetObserve(t *testing.T) {
 	if err := s.Reload(t.Context()); err != nil { // no change: no call
 		t.Fatal(err)
 	}
-	x.Override(5, "")
-	x.Override(5, "admin") // the origin alone: no call
+	x.Override(t.Context(), 5, "")
+	x.Override(t.Context(), 5, "admin") // the origin alone: no call
 	syncSet(t, s)
 	stop()
-	x.Override(6, "")
+	x.Override(t.Context(), 6, "")
 	syncSet(t, s)
 	want := []string{":0 x=0", "a:1 x=1", "b:2 x=1", "b:2 x=5"}
 	if !slices.Equal(got, want) {
@@ -472,11 +472,11 @@ func TestSetObserveVars(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	x.Override(5, "")
+	x.Override(t.Context(), 5, "")
 	syncSet(t, s) // each update gets its own calls
-	host.Override("b", "")
+	host.Override(t.Context(), "b", "")
 	syncSet(t, s)
-	pool.Var(&def.Min).Override(0, "")
+	pool.Var(&def.Min).Override(t.Context(), 0, "")
 	syncSet(t, s)
 	// The port and the group together: one call each.
 	replaceFile(t, path, "db: {host: a, port: 2}\npool: {min: 1, max: 3}\nx: 1\n")
@@ -519,11 +519,11 @@ func TestSetObserveFolds(t *testing.T) {
 		s.Observe(context.Background(), func(snap *Snapshot) {
 			got = append(got, [2]int{a.In(snap), b.In(snap)})
 			if a.In(snap) == 1 {
-				a.Override(2, "")
-				b.Override(2, "")
+				a.Override(context.Background(), 2, "")
+				b.Override(context.Background(), 2, "")
 			}
 		}, a, b)
-		a.Override(1, "")
+		a.Override(t.Context(), 1, "")
 		syncSet(t, s)
 		if want := [][2]int{{0, 0}, {1, 0}, {2, 2}}; !slices.Equal(got, want) {
 			t.Errorf("got %v, want %v", got, want)
@@ -545,12 +545,12 @@ func TestSetObserveFolds(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			a.Override(1, "")
+			a.Override(context.Background(), 1, "")
 		}()
 		<-entered
-		a.Override(2, "") // fn is busy: these return at once
-		b.Override(3, "")
-		a.Override(4, "")
+		a.Override(t.Context(), 2, "") // fn is busy: these return at once
+		b.Override(t.Context(), 3, "")
+		a.Override(t.Context(), 4, "")
 		close(release)
 		<-done
 		syncSet(t, s)
@@ -593,7 +593,7 @@ func TestSetObserveConsistent(t *testing.T) {
 	})
 	wg.Go(func() {
 		for i := 1; i <= n; i++ {
-			if err := c.Override(i, ""); err != nil {
+			if err := c.Override(context.Background(), i, ""); err != nil {
 				t.Error(err)
 			}
 		}
@@ -659,8 +659,8 @@ func TestObserveFirstCallPanic(t *testing.T) {
 		defer func() { recover() }()
 		s.Observe(context.Background(), func(*Snapshot) { batches++; panic("first call") })
 	}()
-	a.Override(1, "")
-	a.Override(2, "")
+	a.Override(t.Context(), 1, "")
+	a.Override(t.Context(), 2, "")
 	syncSet(t, s)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -717,11 +717,11 @@ func TestObserveContext(t *testing.T) {
 		batches := 0
 		a.Observe(ctx, func(c Change[int]) { got = append(got, c.Value) })
 		s.Observe(ctx, func(*Snapshot) { batches++ })
-		a.Override(1, "")
+		a.Override(t.Context(), 1, "")
 		synctest.Wait() // delivered
 		cancel()
 		synctest.Wait() // the observers stop on the context.AfterFunc goroutine
-		a.Override(2, "")
+		a.Override(t.Context(), 2, "")
 		synctest.Wait()
 		if !slices.Equal(got, []int{0, 1}) || batches != 2 {
 			t.Errorf("got %v and %d batches, want [0 1] and 2", got, batches)
@@ -797,11 +797,11 @@ func TestObserverPanic(t *testing.T) {
 	if st := s.Status(); !st.OK() {
 		t.Errorf("status %+v", st)
 	}
-	if err := a.Override(3, "admin"); err != nil {
+	if err := a.Override(t.Context(), 3, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
-	if err := g.Var(&def.X).Override(3, "admin"); err != nil {
+	if err := g.Var(&def.X).Override(t.Context(), 3, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -850,11 +850,11 @@ func TestObserverPanicFailsInit(t *testing.T) {
 		}
 	})
 	b.Observe(context.Background(), func(c Change[int]) { bs = append(bs, c.Value) })
-	if err := a.Override(5, "early"); err != nil {
+	if err := a.Override(t.Context(), 5, "early"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, a, 0, SourceDefault)
-	if err := a.ClearOverride("early"); err != nil {
+	if err := a.ClearOverride(t.Context(), "early"); err != nil {
 		t.Fatal(err)
 	}
 	err := s.Init(t.Context())
@@ -903,7 +903,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 			var logs syncBuffer
 			s := New(WithLogger(textLogger(&logs, false)))
 			a := s.Define("a", 0, "")
-			if err := a.Override(1, "early"); err != nil {
+			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
 			}
 			release := make(chan struct{})
@@ -927,7 +927,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 			var logs syncBuffer
 			s := New(WithLogger(textLogger(&logs, false)))
 			a := s.Define("a", 0, "")
-			if err := a.Override(1, "early"); err != nil {
+			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
 			}
 			release := make(chan struct{})
@@ -972,7 +972,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 			var logs syncBuffer
 			s := New(WithLogger(textLogger(&logs, false)))
 			a := s.Define("a", 0, "")
-			if err := a.Override(1, "early"); err != nil {
+			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
 			}
 			var got []int
@@ -1000,7 +1000,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := New(WithLogger(discard))
 			a := s.Define("a", 0, "")
-			if err := a.Override(1, "early"); err != nil {
+			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
 			}
 			release := make(chan struct{})
@@ -1024,7 +1024,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := New(WithLogger(discard))
 			a := s.Define("a", 0, "", Dynamic())
-			if err := a.Override(1, "early"); err != nil {
+			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
 			}
 			release := make(chan struct{})
@@ -1033,7 +1033,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 				got = append(got, c.Value)
 				switch c.Value {
 				case 1:
-					a.Override(2, "admin") // delivered after Init's
+					a.Override(context.Background(), 2, "admin") // delivered after Init's
 				case 2:
 					<-release
 				}
@@ -1072,12 +1072,12 @@ func TestStopConcurrent(t *testing.T) {
 			<-release
 		}
 	})
-	go a.Override(1, "")
+	go a.Override(t.Context(), 1, "")
 	<-entered
 	stop() // while fn runs, from another goroutine
-	a.Override(2, "")
+	a.Override(t.Context(), 2, "")
 	close(release)
-	a.Override(3, "")
+	a.Override(t.Context(), 3, "")
 	syncSet(t, s)
 	mu.Lock()
 	defer mu.Unlock()

@@ -72,17 +72,16 @@ type modelPair struct{ X, Y int }
 var modelPairDefault = modelPair{X: 30, Y: 70}
 
 // A modelPatch is a YAML value of the struct var. It sets some fields (a
-// null field to 0), or, if null itself, every field to 0.
+// null field sets nothing, so it keeps the value below), or, if null
+// itself, nothing at all: the source then gives no value.
 type modelPatch struct {
 	null bool
 	x, y *int
 }
 
-// apply returns the patch merged onto v.
+// apply returns the patch merged onto v. A null patch gives no value, so
+// callers make no layer of it; for one, apply changes nothing.
 func (pt *modelPatch) apply(v modelPair) modelPair {
-	if pt.null {
-		return modelPair{}
-	}
 	if pt.x != nil {
 		v.X = *pt.x
 	}
@@ -165,12 +164,14 @@ func (ls *modelLayers) clone() modelLayers {
 }
 
 // A modelText is the text of a value and, if ok, what it parses to: an
-// int, or the patch of the struct var.
+// int, or the patch of the struct var, unless null, which gives no value
+// (the source sets nothing).
 type modelText struct {
 	text  string
 	value int
 	patch *modelPatch
 	ok    bool
+	null  bool
 }
 
 // A modelFile is a YAML file written by TestModel, with the values it
@@ -337,7 +338,7 @@ func (m *model) reload(initialize bool) (modelLayers, modelWant) {
 		for key, txt := range m.environ {
 			prefix := fmt.Sprintf("midflight: $%s: %s: ", modelEnv(key), key)
 			switch {
-			case txt.text == "": // unset
+			case txt.text == "" || txt.null: // unset, or sets nothing
 			case !txt.ok:
 				bad = true
 				contains = append(contains, prefix)
@@ -591,9 +592,9 @@ func (r *modelRun) entry(key string) entry {
 // override overrides the var key with v from origin.
 func (r *modelRun) override(key string, v any, origin string) error {
 	if key == modelPairKey {
-		return r.pair.Override(v.(modelPair), origin)
+		return r.pair.Override(context.Background(), v.(modelPair), origin)
 	}
-	return r.vars[key].Override(v.(int), origin)
+	return r.vars[key].Override(context.Background(), v.(int), origin)
 }
 
 // txOverride records the override of the var key with v in tx.
@@ -641,8 +642,10 @@ func (r *modelRun) update(origin string) (string, modelWant, error) {
 			record = append(record, func(tx *Tx) { r.txOverride(tx, key, v) })
 		case 1:
 			txt := r.randText(key, false)
-			c.l.ok, c.l.value, c.bad = true, txt.value, !txt.ok
-			if key == modelPairKey && txt.ok { // merged onto the sources below the override
+			// A null text clears the override. A patch of the struct var
+			// merges onto the sources below the override.
+			c.l.ok, c.l.value, c.bad = !txt.null, txt.value, !txt.ok
+			if key == modelPairKey && txt.ok && !txt.null {
 				below, _, _ := r.m.layers.below(key, SourceOverride)
 				c.l.value, c.l.patch, c.l.text = txt.patch.apply(below.(modelPair)), txt.patch, txt.text
 			}
@@ -660,7 +663,7 @@ func (r *modelRun) update(origin string) (string, modelWant, error) {
 		changes = append(changes, c)
 	}
 	want := r.m.commit(r.m.batch(changes))
-	err := r.s.Update(origin, func(tx *Tx) error {
+	err := r.s.Update(context.Background(), origin, func(tx *Tx) error {
 		for _, fn := range record {
 			fn(tx)
 		}
@@ -672,9 +675,9 @@ func (r *modelRun) update(origin string) (string, modelWant, error) {
 // clearOverride clears the override of the var key from origin.
 func (r *modelRun) clearOverride(key, origin string) error {
 	if key == modelPairKey {
-		return r.pair.ClearOverride(origin)
+		return r.pair.ClearOverride(context.Background(), origin)
 	}
-	return r.vars[key].ClearOverride(origin)
+	return r.vars[key].ClearOverride(context.Background(), origin)
 }
 
 // newModelRun returns an initialized Set with valid random sources, and
@@ -742,11 +745,13 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 	// Draw sources and overrides until Init can succeed. The Set checks
 	// flags and overrides made before Init only at Init.
 	var args []string
+	nullPatches := make(map[string]string) // Tx.Patch texts that set nothing, by key
 	for {
 		r.m.file = r.validFile()
 		clear(r.m.environ)
 		clear(r.m.layers[SourceFlag])
 		clear(r.m.layers[SourceOverride])
+		clear(nullPatches)
 		args = nil
 		for _, key := range r.m.keys {
 			if r.rng.IntN(3) == 0 {
@@ -761,8 +766,13 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 				} else {
 					v := r.rng.IntN(101)
 					text, l.value = strconv.Itoa(v), v
+					if r.rng.IntN(8) == 0 {
+						text, l.patch = "~", &modelPatch{null: true}
+					}
 				}
-				r.m.layers[SourceFlag][key] = l
+				if l.patch == nil || !l.patch.null { // a null flag sets nothing
+					r.m.layers[SourceFlag][key] = l
+				}
 				args = append(args, fmt.Sprintf("-%s=%s", key, text))
 			}
 			if r.rng.IntN(6) == 0 {
@@ -774,6 +784,10 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 				default: // Init merges it onto file, env and flag
 					l.text, l.patch, _ = r.randPatch()
 					l.value = l.patch.apply(modelPairDefault)
+				}
+				if l.patch != nil && l.patch.null { // it clears the override, of which there is none
+					nullPatches[key] = l.text
+					continue
 				}
 				r.m.layers[SourceOverride][key] = l
 			}
@@ -795,7 +809,12 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 	together := r.rng.IntN(2) == 0 // one Update, staged as one until Init
 	for _, key := range r.m.keys {
 		l, ok := r.m.start[key]
+		text, null := nullPatches[key]
 		switch {
+		case null && !together:
+			if err := patch(r.s, key, text, "deploy"); err != nil {
+				t.Fatal(err)
+			}
 		case !ok || together:
 		case l.patch != nil:
 			if err := patch(r.s, key, l.text, l.origin); err != nil {
@@ -808,9 +827,11 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 		}
 	}
 	if together {
-		if err := r.s.Update("deploy", func(tx *Tx) error {
+		if err := r.s.Update(t.Context(), "deploy", func(tx *Tx) error {
 			for _, key := range r.m.keys {
-				if l, ok := r.m.start[key]; ok && l.patch != nil {
+				if text, ok := nullPatches[key]; ok {
+					tx.Patch(key, text)
+				} else if l, ok := r.m.start[key]; ok && l.patch != nil {
 					tx.Patch(key, l.text)
 				} else if ok {
 					r.txOverride(tx, key, l.value)
@@ -826,7 +847,8 @@ func newModelRun(t *testing.T, seed uint64) *modelRun {
 			t.Fatalf("seed %d: %s before Init = %v from %v, want the default %v", seed, key, got, info.Source, defaults[key])
 		}
 	}
-	r.log = append(r.log, fmt.Sprintf("setup: file %q, environment %s, flags %q, overrides %v (with one Update: %v)", r.m.file.text, r.environ(), args, r.m.start, together))
+	r.log = append(r.log, fmt.Sprintf("setup: file %q, environment %s, flags %q, overrides %v, null patches %v (with one Update: %v)",
+		r.m.file.text, r.environ(), args, r.m.start, nullPatches, together))
 	want := r.m.commit(r.m.reload(true))
 	err := r.s.Init(r.t.Context())
 	r.log = append(r.log, fmt.Sprintf("Init: %v", err))
@@ -941,14 +963,17 @@ func (r *modelRun) step(i int) {
 	case n < 63:
 		txt := r.randText(key, false)
 		desc = fmt.Sprintf("Tx.Patch(%q, %q) from %q", key, txt.text, origin)
-		if txt.ok {
+		switch {
+		case txt.null: // sets nothing: clears the override
+			want = r.m.commit(r.m.clear(key, origin))
+		case txt.ok:
 			l := modelLayer{ok: true, value: txt.value, origin: origin}
 			if key == modelPairKey { // merged onto the sources below the override
 				below, _, _ := r.m.layers.below(key, SourceOverride)
 				l.value, l.patch, l.text = txt.patch.apply(below.(modelPair)), txt.patch, txt.text
 			}
 			want = r.m.commit(r.m.set(key, l, "midflight: "+key+": "))
-		} else {
+		default:
 			want = modelWant{err: true, contains: []string{"midflight: " + key + ": "}}
 		}
 		err = patch(r.s, key, txt.text, origin)
@@ -1163,7 +1188,7 @@ func (r *modelRun) randField(name string) int {
 
 // randPatch returns a valid YAML value of the struct var in flow style,
 // its patch, and (unless null) its fields as "name: value" lines for
-// block style.
+// block style. A null field keeps the value below.
 func (r *modelRun) randPatch() (text string, pt *modelPatch, fields []string) {
 	if r.rng.IntN(15) == 0 {
 		return []string{"null", "~"}[r.rng.IntN(2)], &modelPatch{null: true}, nil
@@ -1171,11 +1196,12 @@ func (r *modelRun) randPatch() (text string, pt *modelPatch, fields []string) {
 	pt = new(modelPatch)
 	fields = []string{}
 	for _, name := range r.subset("x", "y") {
+		if r.rng.IntN(15) == 0 {
+			fields = append(fields, name+": "+[]string{"null", "~"}[r.rng.IntN(2)])
+			continue
+		}
 		v := r.randField(name)
 		text := r.formatInt(v, false)
-		if r.rng.IntN(15) == 0 {
-			v, text = 0, "null"
-		}
 		if name == "x" {
 			pt.x = &v
 		} else {
@@ -1219,14 +1245,14 @@ func (r *modelRun) randText(key string, env bool) modelText {
 			return modelText{}
 		}
 		text, pt, _ := r.randPatch()
-		return modelText{text: text, patch: pt, ok: true}
+		return modelText{text: text, patch: pt, ok: true, null: pt.null}
 	}
 	switch n := r.rng.IntN(100); {
 	case n < 5 || !env && n < 10:
 		bad := []string{"", "x", "1.5", "  ", "[1]", "true", "-0x10", "'5'", "{a: 1}", "1e2", "99999999999999999999"}
 		return modelText{text: bad[r.rng.IntN(len(bad))]}
 	case n < 15:
-		return modelText{text: []string{"null", "~"}[n%2], ok: true}
+		return modelText{text: []string{"null", "~", " Null # c", "--- NULL"}[n%4], ok: true, null: true}
 	case env && n < 35:
 		return modelText{}
 	}
@@ -1345,13 +1371,13 @@ func (r *modelRun) blockValue(w *modelWriter, key string) {
 	w.write("\n")
 }
 
-// fileValue returns a value for key in a file.
+// fileValue returns a value for key in a file. A null gives no value.
 func (r *modelRun) fileValue(key string) modelText {
 	switch r.rng.IntN(20) {
 	case 0:
-		return modelText{text: "null", ok: true}
+		return modelText{text: "null", ok: true, null: true}
 	case 1:
-		return modelText{text: "~", ok: true}
+		return modelText{text: "~", ok: true, null: true}
 	}
 	v := r.randInt(key)
 	return modelText{text: r.formatInt(v, false), value: v, ok: true}
@@ -1390,15 +1416,19 @@ func (w *modelWriter) write(s string) {
 	}
 }
 
-// value writes txt as the value of key.
+// value writes txt as the value of key, which gives none if null.
 func (w *modelWriter) value(key string, txt modelText) {
-	w.values[key] = modelLayer{ok: true, value: txt.value, origin: fmt.Sprintf("%s:%d:%d", w.path, w.line, w.col)}
+	if !txt.null {
+		w.values[key] = modelLayer{ok: true, value: txt.value, origin: fmt.Sprintf("%s:%d:%d", w.path, w.line, w.col)}
+	}
 	w.write(txt.text)
 }
 
 // pair writes text as the value of the struct var; pt is its patch,
-// merged onto the default.
+// merged onto the default, which gives none if null.
 func (w *modelWriter) pair(text string, pt *modelPatch) {
-	w.values[modelPairKey] = modelLayer{ok: true, value: pt.apply(modelPairDefault), origin: fmt.Sprintf("%s:%d:%d", w.path, w.line, w.col)}
+	if !pt.null {
+		w.values[modelPairKey] = modelLayer{ok: true, value: pt.apply(modelPairDefault), origin: fmt.Sprintf("%s:%d:%d", w.path, w.line, w.col)}
+	}
 	w.write(text)
 }

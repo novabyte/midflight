@@ -345,7 +345,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			}
 			runSet(t, s, Watch(time.Second))
 			time.Sleep(500 * time.Millisecond) // between polls
-			if err := hi.Override(3, "peer:node-7"); err != nil {
+			if err := hi.Override(t.Context(), 3, "peer:node-7"); err != nil {
 				t.Fatal(err)
 			}
 
@@ -360,7 +360,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			}
 
 			// An override that does not fix it causes one more read.
-			if err := hi.Override(4, "peer:node-7"); err != nil {
+			if err := hi.Override(t.Context(), 4, "peer:node-7"); err != nil {
 				t.Fatal(err)
 			}
 			polls(4)
@@ -368,7 +368,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			wantTriggers(t, &r, "init", "watch failed", "watch failed")
 
 			// An override that fixes it lets the file apply.
-			if err := hi.Override(6, "peer:node-7"); err != nil {
+			if err := hi.Override(t.Context(), 6, "peer:node-7"); err != nil {
 				t.Fatal(err)
 			}
 			polls(1)
@@ -392,7 +392,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			replaceFile(t, path, "min: 8\nmax: 10\n")
 			polls(3)
 			wantValue(t, lo, 6, SourceFile)
-			if err := hi.ClearOverride("admin"); err != nil {
+			if err := hi.ClearOverride(t.Context(), "admin"); err != nil {
 				t.Fatal(err)
 			}
 			polls(1)
@@ -407,7 +407,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			var logs syncBuffer
 			var r recorder
 			s, lo, hi := setup(t, "min: 5\nmax: 10\n", &logs, &r)
-			if err := hi.Override(3, "deploy"); err != nil {
+			if err := hi.Override(t.Context(), 3, "deploy"); err != nil {
 				t.Fatal(err)
 			}
 			wantError(t, s.Init(t.Context()), "midflight: min exceeds max")
@@ -417,7 +417,7 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 			wantTriggers(t, &r, "init failed")
 
 			// Clearing the override staged before the first read retries it.
-			if err := hi.ClearOverride("admin"); err != nil {
+			if err := hi.ClearOverride(t.Context(), "admin"); err != nil {
 				t.Fatal(err)
 			}
 			polls(1)
@@ -504,7 +504,7 @@ func TestUpdaterPanics(t *testing.T) {
 	}
 	var errs []error
 	err := s.Run(context.Background(), func(_ context.Context, s *Set) error {
-		errs = append(errs, a.Override(13, "updater"), patch(s, "a", "13", "updater"), a.Override(2, "updater"))
+		errs = append(errs, a.Override(context.Background(), 13, "updater"), patch(s, "a", "13", "updater"), a.Override(context.Background(), 2, "updater"))
 		return errors.New("done")
 	})
 	wantError(t, err, "done")

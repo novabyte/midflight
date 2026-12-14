@@ -64,17 +64,26 @@ func (src Source) MarshalText() ([]byte, error) { return []byte(src.String()), n
 type Set struct {
 	options // set by New, never changed
 
-	// updateMu serializes the updates: Init and Reload, which hold it
-	// while they read the sources, and every other change (see apply).
-	// It is taken before mu, and held while Set checks and Equal
-	// functions run. The layers and states of the vars and status.loaded
-	// are written with both held, so either is enough to read them. So
-	// are files and loaded, except that an Init whose context is done
-	// while it waits for updateMu writes them with mu alone (see
-	// Set.Init), so they are read with mu held. It is taken only through
-	// updating, which turns an update made by the code it runs into
-	// ErrReentrant, and whose wait stops when the update's context is
-	// done (see updateLock).
+	// readMu serializes the reads of the sources: Init and Reload hold it
+	// while they read and decode the files and the environment, with no
+	// other lock, and until their values are applied, so that the reads
+	// apply in the order they were made and a read never applies over a
+	// newer one. Overrides, flags and Set.Update never take it, so they
+	// never wait for a file. It is taken before updateMu, only through
+	// reading, which turns a read made by code that an update or a read
+	// runs into ErrReentrant, and whose wait stops when the context of the
+	// read is done (see updateLock).
+	readMu updateLock
+
+	// updateMu serializes the updates: the application of the values that
+	// Init and Reload read (see Set.reload), and every other change (see
+	// apply). It is taken after readMu and before mu, and held while Set
+	// checks and Equal functions run, never while a file is read. The
+	// layers and states of the vars and status.loaded are written with
+	// both updateMu and mu held, so either is enough to read them. It is
+	// taken only through updating, which turns an update made by the code
+	// it runs into ErrReentrant, and whose wait stops when the update's
+	// context is done (see updateLock).
 	updateMu updateLock
 
 	// mu guards the fields below, and the layers and observers of the
@@ -86,11 +95,12 @@ type Set struct {
 	keys      map[string]entry    // by key
 	envs      map[string]envOwner // the environment variables read, by name
 	root      node                // fixed once loaded
-	files     []fileState         // read by Init and Reload, fixed when Init is called
-	loaded    bool                // Init has been called
+	files     []fileState         // read by Init and Reload, fixed when Init is called; written with readMu held too (see reload)
+	loaded    bool                // Init has been called; written with readMu held too, or once Init stops waiting for it
 	checks    []*setCheck         // of Set.Check and Group.Check; fixed once loaded
 	secrets   bool                // a var is secret; fixed once loaded
 	aliases   bool                // a var has old keys (see Alias); fixed once loaded
+	sections  map[string]string   // the usage of the sections of Bind, by key, for the help
 	flagFiles []string            // given with the files flag (see WithFilesFlag)
 	// aliasFlags are the uses of the flags of old keys (see Alias), set
 	// before the first successful read.
@@ -101,7 +111,9 @@ type Set struct {
 	// checks refuse a read of the files, reload sets checkRefused and
 	// records overrides in refusedAt, so that Watch reads the files again
 	// once an override may have changed the outcome. All three are
-	// written with updateMu and mu held.
+	// written with mu held, and overrides and refusedAt with updateMu too;
+	// a read whose files are invalid clears checkRefused with readMu and
+	// mu held (see reload).
 	overrides    uint64
 	refusedAt    uint64
 	checkRefused bool
@@ -115,6 +127,19 @@ type Set struct {
 	// update that changes states its own (see apply). It is stored with mu
 	// held and read with no lock.
 	snap atomic.Pointer[Snapshot]
+
+	// log holds the logger of SetLogger, or of WithLogger until then; nil
+	// for the default (see logger). It is stored and loaded with no lock,
+	// so that the logger can be swapped while updates are applied and
+	// delivered.
+	log atomic.Pointer[slog.Logger]
+
+	// checking holds, while a Set check of s runs, what the check reads
+	// (see checkReads), and is nil otherwise. runChecks stores it with
+	// updateMu held; Var.Load and Group.Load read it with no lock, so that
+	// a Load by the check fails it, at the cost of one atomic load when no
+	// check runs.
+	checking atomic.Pointer[checkReads]
 
 	// The notifications of the updates (see enqueue), delivered in update
 	// order by one goroutine at a time (see drain) and folded past a limit
@@ -130,6 +155,7 @@ type Set struct {
 	delivered uint64        // updates delivered, folded ones included
 	progress  chan struct{} // closed on each delivery; nil unless a goroutine waits (see await)
 	startErrs []error       // the observer panics of the first successful read's notification
+	startLeft bool          // awaitStartup stopped waiting for that notification, whose panics drain then logs
 	reporting bool          // a goroutine runs reportQueue
 	reported  int           // the depth last reported to MetricsHooks.QueueDepth
 	folded    int           // updates folded, not yet reported to MetricsHooks.Folded
@@ -139,11 +165,6 @@ type Set struct {
 	run   []notification
 	calls []deliverer
 
-	// checking records what a Set check reads with Var.Load and Group.Load
-	// while it runs for the first successful read, nil otherwise (see
-	// runChecks), so that reads cost nothing more afterwards.
-	checking atomic.Pointer[checkReads]
-
 	optsOnce sync.Once
 	opts     yaml.Options
 }
@@ -152,9 +173,9 @@ type Set struct {
 type options struct {
 	envPrefix    string
 	flags        *flag.FlagSet
-	unknown      UnknownKeys // 0 for RejectUnknownKeysOnReload
-	log          *slog.Logger
-	naming       KeyNaming // 0 for SnakeCase
+	unknown      UnknownKeys  // 0 for RejectUnknownKeysOnReload
+	withLog      *slog.Logger // of WithLogger, which New stores in Set.log
+	naming       KeyNaming    // 0 for SnakeCase
 	metrics      MetricsHooks
 	maxFileSize  int64  // 0 for defaultMaxFileSize, negative for no limit
 	defaultFiles []File // see WithFiles and WithOptionalFiles
@@ -178,10 +199,16 @@ type testHooks struct {
 	// made before parsing and before it takes updateMu, so a test can run
 	// an Init in between.
 	beforeUpdate func()
+	// afterRead, if not nil, is called by Set.reload once it has read the
+	// sources, before it takes updateMu, with readMu held, so a test can
+	// try to make a newer read apply first.
+	afterRead func()
 	// logDest, if not nil, replaces the handler of slog.Default for a Set
 	// without a logger (see defaultHandler), so that parallel tests can
-	// check those records without slog.SetDefault.
-	logDest slog.Handler
+	// check those records without slog.SetDefault. New makes logDefault,
+	// the logger that writes to it, once.
+	logDest    slog.Handler
+	logDefault *slog.Logger
 	// maxQueue, if not 0, replaces maxQueue (see Set.enqueue), so that a
 	// test folds a few updates.
 	maxQueue int
@@ -232,13 +259,17 @@ const aliasFactor = 4
 //
 // New panics if given the zero Option.
 func New(opts ...Option) *Set {
-	s := &Set{updateMu: newUpdateLock()}
+	s := &Set{readMu: newUpdateLock(), updateMu: newUpdateLock()}
 	s.snap.Store(&Snapshot{set: s})
 	for _, opt := range opts {
 		if opt.apply == nil {
 			panic("midflight: New called with the zero Option")
 		}
 		opt.apply(&s.options)
+	}
+	s.log.Store(s.withLog)
+	if s.hooks != nil && s.hooks.logDest != nil {
+		s.hooks.logDefault = slog.New(defaultHandler{dest: s.hooks.logDest})
 	}
 	if name := s.filesFlag; name != "" {
 		usage := filesFlagUsage(s.defaultFiles)
@@ -320,9 +351,12 @@ func WithLookupEnv(lookup func(key string) (string, bool)) Option {
 // in the package docs). Define the vars before flags is parsed, and parse
 // flags before Init.
 //
-// The flag of a list (a slice other than []byte) may be repeated, each
-// occurrence adding its items; the list is nil only if every occurrence is
-// null. The flag of any other var takes its last occurrence.
+// The flag of a list (a slice other than []byte) may be repeated. Each
+// occurrence adds one item, commas included, or the items of a YAML list
+// such as [a, b]; an occurrence that is null adds none, and the flag sets
+// nothing if every occurrence is null. The flag of any other var takes
+// its last occurrence, which sets nothing if null. The flag of a bool may
+// be given without a value, as -debug.
 //
 // A flag is checked as flags is parsed, and its error returned to the flag
 // package, but Init applies its value (see "Before Init"). Until then, its
@@ -347,13 +381,16 @@ func WithFlags(flags *flag.FlagSet) Option { return Option{func(o *options) { o.
 //
 //	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
 //
+// [Set.SetLogger] replaces l later, such as with a logger that the program
+// builds from its configuration once Init has read it.
+//
 // Some trace records are written under the update lock, so a slow handler
 // at LevelTrace delays updates, and a change of values that the handler
 // makes for such a record fails with [ErrReentrant]. The delivery
 // goroutine writes the records of value changes, so they may come after
 // other records of the goroutine that made the update. A panic in the
 // handler is not recovered, as in log/slog.
-func WithLogger(l *slog.Logger) Option { return Option{func(o *options) { o.log = l }} }
+func WithLogger(l *slog.Logger) Option { return Option{func(o *options) { o.withLog = l }} }
 
 // WithKeyNaming returns an Option that sets how the YAML key of a struct
 // field is derived from its Go name when its yaml tag gives no name, for
@@ -548,9 +585,9 @@ type unknownRead struct {
 
 // WithMaxFileSize returns an Option that limits the size of the files that
 // Init and Reload read to n bytes; a larger file is an error. The default
-// limit, also for n == 0, is 4 MiB; n < 0 removes it. Whatever the limit,
-// reading a file that is not a regular file, such as a named pipe or a
-// device, is an error.
+// limit, also for n == 0, is 4 MiB; n < 0 removes it. A pipe or a device
+// that Init reads (see "Files" in the package docs) is checked as it is
+// read; without a limit, its read stops when the context of Init is done.
 func WithMaxFileSize(n int64) Option { return Option{func(o *options) { o.maxFileSize = n }} }
 
 // WithClone returns an Option that makes the Set copy values of type T
@@ -567,8 +604,9 @@ func WithMaxFileSize(n int64) Option { return Option{func(o *options) { o.maxFil
 // unexported fields, which are copied as they are.
 //
 // fn is called with no lock of the Set held: by reads, on the goroutine of
-// the caller, so it must be safe for concurrent use, and by updates, under
-// the update lock (see [ErrReentrant]). A read, [Set.Define] and
+// the caller, so it must be safe for concurrent use, by updates, under the
+// update lock, and by reloads as they read the files, before they take it
+// (see [ErrReentrant]). A read, [Set.Define] and
 // [Set.Bind] pass its panics on; an update recovers them as a [PanicError]
 // of kind [PanicClone].
 //
@@ -782,7 +820,7 @@ func (s *Set) Define[T any](key string, def T, usage string, opts ...VarOption) 
 // whose values are of type typ (see Var.typ).
 func (s *Set) define[T any](key string, def T, usage string, o varOptions[T], typ reflect.Type) *Var[T] {
 	f, d := s.newVar(key, def, usage, o, typ)
-	s.register(fmt.Sprintf("Define(%q)", key), d)
+	s.register(fmt.Sprintf("Define(%q)", key), nil, d)
 	return f
 }
 
@@ -809,9 +847,13 @@ func (s *Set) newVar[T any](key string, def T, usage string, o varOptions[T], ty
 	if pairs { // its keys must be valid for its text to read back (see KeyValues)
 		checks = append([]func(T) error{pairsCheck[T]}, checks...)
 	}
+	clone := cloneFunc[T](s.funcs)
+	if typ != nil && typ.Kind() != reflect.Interface { // T is any: copy the typ it holds
+		clone, _ = any(typedClone(s.funcs, typ)).(func(T) T)
+	}
 	f := &Var[T]{key: key, usage: usage, env: o.env, secret: o.secret || redacted, dynamic: o.dynamic, envFile: o.envFile, isText: isTextType(t),
-		commas: isSimpleList(pt), repeat: repeats(pt) || pairs, merge: merges(t), pairs: pairs, typ: typ, set: s, checks: checks,
-		clone: cloneFunc[T](s.funcs), mustSet: o.mustSet}
+		commas: isSimpleList(pt), repeat: repeats(pt) || pairs, merge: merges(t), pairs: pairs, boolean: isBoolType(t), typ: typ, set: s, checks: checks,
+		clone: clone, mustSet: o.mustSet}
 	def = f.copy(def)
 	f.def = def
 	if !f.mustSet { // the default of a Required var is never its value after Init (see Required)
@@ -856,13 +898,15 @@ type definition struct {
 	flags func()
 }
 
-// register adds the vars of defs to s, in order, all or none: it checks
+// register adds the vars of defs to s, in order, all or none, with the
+// sections of a Bind for the help (see Set.PrintDefaults): it checks
 // everything before it changes anything, so a recovered panic leaves s as
 // it was. It panics, naming call (such as `Define("port")`), if Init has
 // been called or the flags parsed, or if a key or old key conflicts with
 // another key, or a flag or environment variable with that of another var
-// or of the files flag, in s or in defs. s.mu must not be held.
-func (s *Set) register(call string, defs ...definition) {
+// or of the files flag, in s or in defs. The first usage given to a
+// section is kept. s.mu must not be held.
+func (s *Set) register(call string, sections []helpSection, defs ...definition) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -916,6 +960,14 @@ func (s *Set) register(call string, defs ...definition) {
 	}
 	if s.keys == nil {
 		s.keys = make(map[string]entry)
+	}
+	for _, sec := range sections {
+		if s.sections == nil {
+			s.sections = make(map[string]string)
+		}
+		if _, ok := s.sections[sec.key]; !ok {
+			s.sections[sec.key] = sec.usage
+		}
 	}
 	for _, d := range defs {
 		if d.flags != nil {
@@ -1046,7 +1098,12 @@ func (s *Set) newEnvs(b *base, batch []namedEnv) []namedEnv {
 // must not wait for Init, nor for a lock held by the caller of Init. Init
 // does not wait for an observer whose first call (see [Var.Observe]) runs
 // meanwhile: that observer gets the values once its first call returns,
-// and the panic of that call is logged, not returned.
+// and the panic of that call is logged, not returned. If ctx is done
+// before the observers return, Init returns at once an error that wraps
+// ctx.Err() and says that the config was applied but its observers had
+// not finished. The values then stay applied, as the sources were read
+// successfully ([Status].Loaded is true), and the panics of those
+// observers are logged when they come, not returned.
 //
 // Once its observers have run, so that one that sets the level of the
 // logger applies first, Init logs a summary at Info and a trace record per
@@ -1059,20 +1116,22 @@ func (s *Set) newEnvs(b *base, batch []namedEnv) []namedEnv {
 //   - the flags are not parsed, or Init was called before;
 //   - code of the program that it calls panics, such as a check, an
 //     unmarshaler or an observer (see "Errors and panics");
-//   - ctx is done while Init waits for another update or reads the files.
-//     The error wraps ctx.Err(), and the read, if started, is reported to
+//   - ctx is done while Init waits for a reload, reads the files or waits
+//     for another update to apply its values. The error wraps ctx.Err(),
+//     nothing is applied, and the read, if started, is reported to
 //     [MetricsHooks].Read and [Set.Status] as failed. A file read that Init
 //     stops finishes in its own goroutine, which then closes the file;
-//   - it is called by code that an update runs (see [ErrReentrant]). It
-//     then reads nothing and may be called again.
+//   - ctx is done while Init waits for its observers, as above;
+//   - it is called by code that an update or a reload runs (see
+//     [ErrReentrant]). It then reads nothing and may be called again.
 func (s *Set) Init(ctx context.Context) error {
 	if s.flags != nil && !s.flags.Parsed() {
 		return errors.New("midflight: Init called before the flags were parsed")
 	}
 	files := s.Files()
 	// claim records that Init was called and reports whether it was
-	// before. It runs with s.updateMu held, or once ctx is done while
-	// Init waits for it, as a cancelled Init is a failed Init.
+	// before. It runs with s.readMu held, or once ctx is done while Init
+	// waits for it, as a cancelled Init is a failed Init.
 	claim := func() (again bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1086,63 +1145,58 @@ func (s *Set) Init(ctx context.Context) error {
 		}
 		return false
 	}
-	var took time.Duration // how long the read took, for MetricsHooks.Read once updateMu is released
 	var (
-		again   bool         // Init was called before
-		warn    readWarnings // to log once updateMu is released
-		seq     uint64       // the notification of the read, 0 if none (see enqueue)
-		changes []stateChange
-		err     error
+		again bool // Init was called before
+		r     readResult
 	)
-	switch uerr := s.updating(ctx, func() {
+	switch rerr := s.reading(ctx, func() {
 		if again = claim(); again {
 			return
 		}
-		start := time.Now()
-		changes, warn, err = s.reload(ctx, true, "Init")
-		s.readDone(TriggerInit, err)
-		took = time.Since(start)
-		seq = s.enqueue(changes, nil, true)
+		r = s.reload(ctx, true, "Init", TriggerInit)
 	}); {
-	case uerr == ErrReentrant:
+	case rerr == ErrReentrant:
 		return reentrantError("Init called")
-	case uerr != nil:
+	case rerr != nil:
 		again = claim()
 		if !again {
-			return waitCanceled("Init", uerr)
+			return waitCanceled("Init", rerr)
 		}
 	}
 	if again {
 		return errors.New("midflight: Init called twice; use Reload to read the files again")
 	}
-	s.reportPanics(err, false)
-	if seq != 0 {
+	s.reportPanics(r.err, false)
+	if r.seq != 0 {
 		s.reportQueue()
 	}
 	var errs errorList // the read's, then the panics once the values are applied
-	errs.add(err)
-	panics := s.awaitStartup(seq)
+	errs.add(r.err)
+	panics, werr := s.awaitStartup(ctx, r.seq)
 	s.reportPanics(errors.Join(panics...), false)
 	for _, err := range panics {
 		errs.add(err)
 	}
-	if merr := s.metricRead(TriggerInit, took, len(changes), err); merr != nil {
+	if werr != nil {
+		errs.add(observersCanceled("Init", werr))
+	}
+	if merr := s.metricRead(TriggerInit, r.took, len(r.changes), r.err); merr != nil {
 		s.reportPanics(merr, false)
 		errs.add(merr)
 	}
-	if err == nil {
-		s.logInit(len(changes))
+	if r.err == nil {
+		s.logInit(len(r.changes))
 	}
-	s.warnEarlyReads(warn.early)
-	s.warnUnknownKeys(warn.unknown)
-	s.warnDeprecated(warn.deprecated)
+	s.warnEarlyReads(r.warn.early)
+	s.warnUnknownKeys(r.warn.unknown)
+	s.warnDeprecated(r.warn.deprecated)
 	s.warnUnknownEnv()
 	return errs.err()
 }
 
 // waitCanceled returns the error, wrapping err, of what (Init or Reload)
 // whose context was done before it could read the sources: when it was
-// called, or while it waited for another update (see Set.updating).
+// called, or while it waited for another read (see Set.reading).
 func waitCanceled(what string, err error) error {
 	return fmt.Errorf("midflight: %s stopped before reading the sources: %w", what, err)
 }
@@ -1151,6 +1205,21 @@ func waitCanceled(what string, err error) error {
 // Reload), which stopped reading the sources because ctx was done.
 func readCanceled(ctx context.Context, what string) error {
 	return fmt.Errorf("midflight: %s stopped while reading the sources: %w", what, ctx.Err())
+}
+
+// applyCanceled returns the error, wrapping err, of what (Init or Reload),
+// whose context was done once it had read the sources, while it waited for
+// another update to apply them (see Set.reload).
+func applyCanceled(what string, err error) error {
+	return fmt.Errorf("midflight: %s stopped before applying the sources: %w", what, err)
+}
+
+// observersCanceled returns the error, wrapping err, of what (Init, or a
+// Reload that makes the first successful read), whose context was done
+// once it had applied its values, while it waited for their observers
+// (see Set.awaitStartup).
+func observersCanceled(what string, err error) error {
+	return fmt.Errorf("midflight: %s applied the config, but its observers had not finished: %w", what, err)
 }
 
 // logInit logs the Info record of the first successful read, which made
@@ -1181,18 +1250,18 @@ func (s *Set) logInit(changes int) {
 // value, which may be secret. s.mu must not be held, as the logger is user
 // code.
 func (s *Set) warnEarlyReads(reads []earlyRead) {
-	l := s.logger()
-	if len(reads) == 0 || !l.Enabled(context.Background(), slog.LevelWarn) {
+	if len(reads) == 0 || !s.logger().Enabled(context.Background(), slog.LevelWarn) {
 		return
 	}
 	for _, r := range reads {
-		l.Warn("midflight: read before Init, got the default", "key", r.key, "source", r.source, "origin", r.origin)
+		s.logger().Warn("midflight: read before Init, got the default", "key", r.key, "source", r.source, "origin", r.origin)
 	}
 }
 
 // readDone records the outcome of a read by trigger in the status of s,
-// and traces a read that succeeds after a failed one. s.updateMu must be
-// held.
+// and traces a read that succeeds after a failed one. s.readMu must be
+// held, and s.updateMu too if err is nil, as the read then sets
+// status.loaded (see apply), and s.mu not.
 func (s *Set) readDone(trigger Trigger, err error) {
 	if s.recordRead(err) {
 		s.trace(context.Background(), "midflight: sources read again after a failure", "trigger", trigger.String())
@@ -1206,10 +1275,18 @@ func (s *Set) readDone(trigger Trigger, err error) {
 // "Sources and precedence" in the package docs), and restart-only vars
 // keep their values (see "Restart-only and dynamic vars").
 //
+// Reload reads the files before it takes the lock of the updates, so
+// overrides and other updates do not wait for the files, and Reload
+// applies whatever overrides were made meanwhile. Reloads run one at a
+// time, each from its read to its update, so that a reload never applies
+// older files over newer ones.
+//
 // Reload returns once the values are applied; their logs and observers run
 // afterwards (see "Observing changes"). Until a read succeeds, as after a
 // failed Init, Reload reads and applies everything that Init reads, and
-// waits for the observers, as [Set.Init] does.
+// waits for the observers, as [Set.Init] does, also when ctx is done
+// before they return: the values then stay applied, and the error wraps
+// ctx.Err() and says so.
 //
 // Reload returns an error and changes nothing, so the vars keep their last
 // good values, if:
@@ -1220,11 +1297,13 @@ func (s *Set) readDone(trigger Trigger, err error) {
 //     [WithUnknownKeys]);
 //   - the values that a restart would apply fail a Set check, or no source
 //     but its default would set a [Required] var, now or after a restart;
-//   - ctx is done. The error wraps ctx.Err(), and a read that Reload
-//     stopped is reported to MetricsHooks.Read and Set.Status as failed.
-//     Watch and Signal reload with the context of Run, so their reload
-//     stops with them;
-//   - it is called by code that an update runs (see [ErrReentrant]).
+//   - ctx is done while Reload waits for another reload, reads the files
+//     or waits for another update to apply them. The error wraps
+//     ctx.Err(), and a read that Reload started is reported to
+//     MetricsHooks.Read and Set.Status as failed. Watch and Signal reload
+//     with the context of Run, so their reload stops with them;
+//   - it is called by code that an update or a reload runs (see
+//     [ErrReentrant]).
 //
 // A panic in an observer is logged, and the values stay applied.
 func (s *Set) Reload(ctx context.Context) error {
@@ -1235,61 +1314,87 @@ func (s *Set) Reload(ctx context.Context) error {
 // reloadAs is Reload, reporting trigger to MetricsHooks.Read, and returns
 // the number of changes.
 func (s *Set) reloadAs(ctx context.Context, trigger Trigger) (int, error) {
-	var took time.Duration // how long the read took, for MetricsHooks.Read once updateMu is released
 	var (
-		read    bool         // the sources were read: the read is reported to MetricsHooks.Read
-		first   bool         // the sources had not been read successfully yet
-		warn    readWarnings // to log once updateMu is released
-		seq     uint64       // the notification of the read, 0 if none (see enqueue)
-		changes []stateChange
-		err     error
+		read  bool // the sources were read: the read is reported to MetricsHooks.Read
+		first bool // the sources had not been read successfully yet
+		r     readResult
 	)
-	switch uerr := s.updating(ctx, func() {
+	switch rerr := s.reading(ctx, func() {
 		s.mu.Lock()
 		loaded := s.loaded
-		first = !s.status.loaded
+		first = !s.status.loaded // only reads change it, and readMu is held
 		s.mu.Unlock()
 		if !loaded {
-			err = errors.New("midflight: Reload called before Init")
+			r.err = errors.New("midflight: Reload called before Init")
 			return
 		}
-		start := time.Now()
-		changes, warn, err = s.reload(ctx, first, "Reload")
-		s.readDone(trigger, err)
-		read, took = true, time.Since(start)
-		seq = s.enqueue(changes, nil, first)
+		r, read = s.reload(ctx, first, "Reload", trigger), true
 	}); {
-	case uerr == ErrReentrant:
+	case rerr == ErrReentrant:
 		return 0, reentrantError("Reload called")
-	case uerr != nil:
-		return 0, waitCanceled("Reload", uerr)
+	case rerr != nil:
+		return 0, waitCanceled("Reload", rerr)
 	}
 	if !read {
-		return 0, err
+		return 0, r.err
 	}
+	err := r.err
 	s.reportPanics(err, false)
-	if seq != 0 {
+	if r.seq != 0 {
 		s.reportQueue()
 	}
 	if first {
-		s.reportPanics(errors.Join(s.awaitStartup(seq)...), true)
+		panics, werr := s.awaitStartup(ctx, r.seq)
+		s.reportPanics(errors.Join(panics...), true)
+		if werr != nil { // r.seq is not 0, so the read succeeded
+			err = observersCanceled("Reload", werr)
+		}
 	}
-	s.reportPanics(s.metricRead(trigger, took, len(changes), err), true)
-	if first && err == nil {
-		s.logInit(len(changes))
+	s.reportPanics(s.metricRead(trigger, r.took, len(r.changes), r.err), true)
+	if first && r.err == nil {
+		s.logInit(len(r.changes))
 	}
-	s.warnEarlyReads(warn.early)
-	s.warnUnknownKeys(warn.unknown)
-	s.warnDeprecated(warn.deprecated)
-	return len(changes), err
+	s.warnEarlyReads(r.warn.early)
+	s.warnUnknownKeys(r.warn.unknown)
+	s.warnDeprecated(r.warn.deprecated)
+	return len(r.changes), err
+}
+
+// A readResult is the outcome of a read of the sources (see Set.reload):
+// the changes it applied and their notification, to deliver, and the
+// warnings to log once the locks are released.
+type readResult struct {
+	changes []stateChange
+	warn    readWarnings
+	seq     uint64        // the notification of the read, 0 if none (see enqueue)
+	took    time.Duration // how long the read took, for MetricsHooks.Read
+	err     error
 }
 
 // reload reads the files and, if first (no read has succeeded yet), the
-// environment, applies their values if all are valid, and returns the
-// changes for the caller to enqueue while it holds s.updateMu (see
-// Set.enqueue). The flags and overrides set before the first read are
-// already in their layers (see apply). s.updateMu must be held, and s.mu
-// not, as checks and unmarshalers are user code.
+// environment, applies their values if all are valid, enqueues the
+// changes (see Set.enqueue) and records the outcome of the read for
+// trigger in the status of s (see readDone). The flags and overrides set
+// before the first read are already in their layers (see apply). what
+// (Init or Reload) names the read in its errors.
+//
+// reload runs in two steps, so that no update waits for a file:
+//   - readSources reads and decodes the files and the environment with
+//     no lock of s held but readMu. The unmarshalers and var checks of
+//     their values, and the Clone functions they call, run then.
+//   - Once all are valid, reload takes updateMu (see updating) and
+//     applySources reads again the derived layers of the vars that merge
+//     onto the new values (see Set.derive), applies everything and
+//     enqueues the changes.
+//
+// The overrides made between the two steps are applied before the read,
+// and the read builds on them, as every update resolves the vars from all
+// their layers. Nothing that readSources read can change in between, as
+// only a read changes the files, the versions of the files, the unknown
+// keys accepted (status.seenUnknown) and status.loaded, and readMu
+// serializes the reads until they are applied: a read that waits for
+// updateMu holds readMu, so no newer read can apply first. s.readMu must
+// be held, and no other lock of s.
 //
 // After a failure, the versions of the files read are kept if every file
 // could be read, so that Watch waits for the next version; a file that
@@ -1306,81 +1411,145 @@ func (s *Set) reloadAs(ctx context.Context, trigger Trigger) (int, error) {
 // read that succeeds also returns the vars read before it whose value it
 // changed (see Var.settle).
 //
+// If first, reload also reads the files that are read once, such as pipes
+// (see readOnce), unless an earlier read did. It records in s.files what
+// the read of such a file gives as soon as it has it, whatever the
+// outcome of the reload, and every later read gets the same (see
+// readFile).
+//
 // If ctx is done, reload stops before the next file, during the read of a
-// file (see readFile) or before it applies anything, and returns the error
-// of readCanceled. It then changes nothing, not even the versions of the
-// files read, so that Watch reads a changed file again.
-func (s *Set) reload(ctx context.Context, first bool, what string) ([]stateChange, readWarnings, error) {
+// file (see readFile), or before it applies anything, also while it waits
+// for updateMu, and returns the error of readCanceled or applyCanceled. It
+// then changes nothing, not even the versions of the files read, so that
+// Watch reads a changed file again; only what it read of a file read once
+// stays recorded.
+func (s *Set) reload(ctx context.Context, first bool, what string, trigger Trigger) (res readResult) {
+	start := time.Now()
+	defer func() { res.took = time.Since(start) }()
+	r, err := s.readSources(ctx, first, what)
+	switch {
+	case err != nil: // ctx is done
+		s.readDone(trigger, err)
+		return readResult{err: err}
+	case r.errs.len() > 0:
+		s.trace(ctx, "midflight: sources rejected", "errors", r.errs.len(), "unread", r.unread)
+		if !r.unread {
+			s.mu.Lock()
+			s.files, s.checkRefused = r.files, false
+			s.mu.Unlock()
+		}
+		err = r.errs.err()
+		s.readDone(trigger, err)
+		return readResult{err: err}
+	}
+	if s.hooks != nil && s.hooks.afterRead != nil {
+		s.hooks.afterRead()
+	}
+	if uerr := s.updating(ctx, func() { res = s.applySources(ctx, r, first, trigger) }); uerr != nil {
+		// Only ctx.Err(): reading refused the calls that updating would
+		// refuse, so this goroutine runs no code of an update.
+		err = applyCanceled(what, uerr)
+		s.readDone(trigger, err)
+		return readResult{err: err}
+	}
+	return res
+}
+
+// sourcesRead is what readSources read of the sources: the values of the
+// files and, for the first read, of the environment, one per var of
+// entries, the files with the versions read, and the problems found.
+type sourcesRead struct {
+	entries  []entry
+	files    []fileState
+	fileVals []staged
+	envVals  []staged // if first
+	errs     errorList
+	unread   bool           // a file could not be read
+	mode     unknownRead    // how the read treats unknown keys
+	unknown  []*unknownKeys // of each file, if the read warns about them (see unknownRead)
+	uses     []aliasUse     // of old keys (see Alias) in the files
+	envUses  []aliasUse     // of the variables of old keys
+}
+
+// readSources is the first step of reload: it reads and decodes the files
+// and, if first, the environment, and checks their values. It returns an
+// error only if ctx is done (see readCanceled); the problems of the
+// sources are in errs. It runs unmarshalers, var checks and Clone
+// functions, and records in s.files what it reads of a file read once (see
+// reload). s.readMu must be held, and no other lock of s.
+func (s *Set) readSources(ctx context.Context, first bool, what string) (*sourcesRead, error) {
 	s.mu.Lock()
-	entries, files := s.entries, slices.Clone(s.files)
-	mode := s.unknownRead(first, s.status.seenUnknown)
+	r := &sourcesRead{entries: s.entries, files: slices.Clone(s.files)}
+	r.mode = s.unknownRead(first, s.status.seenUnknown)
 	s.mu.Unlock()
+	entries, files := r.entries, r.files
 	s.trace(ctx, "midflight: reading sources", "init", first, "files", len(files), "vars", len(entries))
-	fileVals := make([]staged, len(entries))
-	var (
-		errs    errorList
-		unknown []*unknownKeys // of each file, if the read warns about them (see unknownRead)
-		uses    []aliasUse     // of old keys (see Alias)
-	)
-	unread := false // a file could not be read
+	r.fileVals = make([]staged, len(entries))
 	for i := range files {
 		if ctx.Err() != nil {
-			return nil, readWarnings{}, readCanceled(ctx, what)
+			return nil, readCanceled(ctx, what)
 		}
-		data, err := readFile(ctx, s.fsys, &files[i], s.fileLimit())
+		data, err := readFile(ctx, s.fsys, &files[i], s.fileLimit(), first)
+		if f := files[i]; first {
+			// A file read once cannot be read again: what its read gave, or
+			// the read that goes on once ctx is done, is kept whatever the
+			// outcome of this read.
+			s.mu.Lock()
+			s.files[i].pending = f.pending
+			if f.once {
+				s.files[i].info, s.files[i].once, s.files[i].data, s.files[i].readErr = f.info, true, f.data, f.readErr
+			}
+			s.mu.Unlock()
+		}
 		if err == nil {
 			s.trace(ctx, "midflight: file read", "path", files[i].Path, "bytes", len(data))
-			var r fileReport
-			if r, err = s.decodeFile(files[i].Path, data, fileVals, mode); r.unknown != nil {
-				unknown = append(unknown, r.unknown)
+			var fr fileReport
+			if fr, err = s.decodeFile(files[i].Path, data, r.fileVals, r.mode); fr.unknown != nil {
+				r.unknown = append(r.unknown, fr.unknown)
 			}
-			uses = append(uses, r.uses...)
+			r.uses = append(r.uses, fr.uses...)
 		} else {
-			unread = true
+			r.unread = true
 		}
 		if err != nil {
-			errs.add(err)
+			r.errs.add(err)
 		}
 	}
-	if errs.len() == 0 {
+	if r.errs.len() == 0 {
 		// The value of the files of a var that merges is complete only
 		// once every file is read.
 		for i, e := range entries {
-			if b := e.common(); b.merge && fileVals[i].ok {
-				if err := e.validate(fileVals[i].value); err != nil {
-					errs.add(newError(b.key, SourceFile, fileVals[i].origin, err))
+			if b := e.common(); b.merge && r.fileVals[i].ok {
+				if err := e.validate(r.fileVals[i].value); err != nil {
+					r.errs.add(newError(b.key, SourceFile, r.fileVals[i].origin, err))
 				}
 			}
 		}
 	}
-	var (
-		envVals []staged
-		envUses []aliasUse // of the variables of old keys
-	)
 	if first {
-		envVals = make([]staged, len(entries))
+		r.envVals = make([]staged, len(entries))
 		for i, e := range entries {
 			b := e.common()
 			if b.env == "" {
 				continue
 			}
-			r, err := s.envText(ctx, b)
-			envUses = append(envUses, r.uses...)
+			er, err := s.envText(ctx, b)
+			r.envUses = append(r.envUses, er.uses...)
 			if err != nil {
-				errs.add(err)
+				r.errs.add(err)
 				continue
 			}
-			if !r.ok {
+			if !er.ok {
 				continue
 			}
-			s.trace(ctx, "midflight: environment variable read", "key", b.key, "var", r.origin[1:])
-			texts := []string{r.text}
-			v, err := e.parseOnto(texts, fileVals[i])
+			s.trace(ctx, "midflight: environment variable read", "key", b.key, "var", er.origin[1:])
+			texts := []string{er.text}
+			v, err := e.parseOnto(texts, r.fileVals[i])
 			if err != nil {
-				errs.add(newError(b.key, SourceEnv, r.origin, err))
+				r.errs.add(newError(b.key, SourceEnv, er.origin, err))
 				continue
 			}
-			envVals[i] = staged{ok: true, value: v, origin: r.origin, texts: texts}
+			r.envVals[i] = staged{ok: true, value: v, origin: er.origin, texts: texts}
 		}
 		unknown := s.unknownEnv()
 		s.mu.Lock()
@@ -1388,50 +1557,60 @@ func (s *Set) reload(ctx context.Context, first bool, what string) ([]stateChang
 		s.mu.Unlock()
 	}
 	if ctx.Err() != nil { // the errors may be those of the reads it stopped
-		return nil, readWarnings{}, readCanceled(ctx, what)
+		return nil, readCanceled(ctx, what)
 	}
+	return r, nil
+}
+
+// applySources is the second step of reload: it reads the derived layers
+// of the vars that merge onto the values of r (see Set.derive), all valid,
+// applies them all as one update, records the outcome for trigger (see
+// readDone) and enqueues the changes, with first as the startup
+// notification. s.updateMu and s.readMu must be held, and s.mu not.
+func (s *Set) applySources(ctx context.Context, r *sourcesRead, first bool, trigger Trigger) readResult {
+	entries := r.entries
+	var errs errorList
 	updates := make([]layerUpdate, 0, 2*len(entries))
-	derive := errs.len() == 0 // onto valid values only
 	for i, e := range entries {
-		updates = append(updates, layerUpdate{e: e, src: SourceFile, st: fileVals[i]})
-		below := fileVals[i]
+		updates = append(updates, layerUpdate{e: e, src: SourceFile, st: r.fileVals[i]})
+		below := r.fileVals[i]
 		if first {
-			updates = append(updates, layerUpdate{e: e, src: SourceEnv, st: envVals[i]})
-			if envVals[i].ok {
-				below = envVals[i]
+			updates = append(updates, layerUpdate{e: e, src: SourceEnv, st: r.envVals[i]})
+			if r.envVals[i].ok {
+				below = r.envVals[i]
 			}
 		}
-		if derive && e.common().merge {
+		if e.common().merge {
 			updates = s.derive(updates, e, below, first, &errs)
 		}
 	}
 	if errs.len() > 0 {
-		s.trace(ctx, "midflight: sources rejected", "errors", errs.len(), "unread", unread)
-		if !unread {
-			s.mu.Lock()
-			s.files, s.checkRefused = files, false
-			s.mu.Unlock()
-		}
-		return nil, readWarnings{}, errs.err()
+		s.trace(ctx, "midflight: sources rejected", "errors", errs.len(), "unread", false)
+		s.mu.Lock()
+		s.files, s.checkRefused = r.files, false
+		s.mu.Unlock()
+		err := errs.err()
+		s.readDone(trigger, err)
+		return readResult{err: err}
 	}
-	a, err := s.apply(updates, func() { s.files, s.checkRefused = files, false })
+	a, err := s.apply(updates, func() { s.files, s.checkRefused = r.files, false })
 	if err != nil {
 		s.mu.Lock()
-		s.files, s.checkRefused, s.refusedAt = files, true, s.overrides
+		s.files, s.checkRefused, s.refusedAt = r.files, true, s.overrides
 		s.mu.Unlock()
 	}
 	warn := readWarnings{early: a.early}
 	if u := s.unknownKeys(); (u == WarnUnknownKeys || u == RejectUnknownKeysOnReload) && err == nil {
 		s.mu.Lock()
-		warn.unknown = s.status.recordUnknownKeys(unknown, mode.track)
+		warn.unknown = s.status.recordUnknownKeys(r.unknown, r.mode.track)
 		s.mu.Unlock()
 	}
 	if s.aliases && err == nil {
 		s.mu.Lock()
 		if first { // the environment and the flags are read once
-			s.status.startUses = slices.Concat(envUses, s.aliasFlags)
+			s.status.startUses = slices.Concat(r.envUses, s.aliasFlags)
 		}
-		warn.deprecated = s.status.recordDeprecated(slices.Concat(uses, s.status.startUses))
+		warn.deprecated = s.status.recordDeprecated(slices.Concat(r.uses, s.status.startUses))
 		s.mu.Unlock()
 	}
 	changes := a.changes
@@ -1441,7 +1620,8 @@ func (s *Set) reload(ctx context.Context, first bool, what string) ([]stateChang
 			changes[i].hidden = nil
 		}
 	}
-	return changes, warn, err
+	s.readDone(trigger, err)
+	return readResult{changes: changes, warn: warn, seq: s.enqueue(changes, nil, first), err: err}
 }
 
 // readWarnings are the warnings of a read of the sources, which the caller
@@ -1537,23 +1717,32 @@ func (s *Set) lookup(key string) (entry, error) {
 // Var.Override and Var.ClearOverride). Before the first read, the change
 // is only staged (see apply). After, it is applied and its notification
 // enqueued, unless it is refused (see refusal). Made by code that an
-// update runs, it fails with ErrReentrant (see updating).
-func (s *Set) set(e entry, src Source, v staged) error {
+// update runs, it fails with ErrReentrant (see updating). If ctx is done
+// before it can take updateMu, it applies nothing and returns an error
+// that wraps ctx.Err(). A flag, whose Set method takes no context, passes
+// context.Background(). No lock of s may be held.
+func (s *Set) set(ctx context.Context, e entry, src Source, v staged) error {
 	key := e.common().key
-	s.trace(context.Background(), "midflight: setting a source", "key", key, "source", src, "origin", v.origin, "clear", !v.ok)
+	s.trace(ctx, "midflight: setting a source", "key", key, "source", src, "origin", v.origin, "clear", !v.ok)
 	if s.hooks != nil && s.hooks.beforeUpdate != nil {
 		s.hooks.beforeUpdate()
 	}
-	a, ok, err := s.change([]layerUpdate{{e: e, src: src, st: v}})
-	if !ok {
-		what := "Override of " + key + " called"
+	a, err, wait := s.change(ctx, []layerUpdate{{e: e, src: src, st: v}})
+	if wait != nil {
+		what := "Override of " + key
 		switch {
 		case src == SourceFlag:
-			what = "flag " + v.origin + " set"
+			what = "flag " + v.origin
 		case !v.ok:
-			what = "ClearOverride of " + key + " called"
+			what = "ClearOverride of " + key
 		}
-		return newErrorMsg(key, src, v.origin, ErrReentrant, reentrantMsg(what))
+		if wait != ErrReentrant {
+			return newErrorMsg(key, src, v.origin, wait, updateCanceled(what, wait))
+		}
+		if src == SourceFlag {
+			return newErrorMsg(key, src, v.origin, ErrReentrant, reentrantMsg(what+" set"))
+		}
+		return newErrorMsg(key, src, v.origin, ErrReentrant, reentrantMsg(what+" called"))
 	}
 	if err != nil && a.reason != 0 {
 		s.metricRejected(key, src, a.reason, err)
@@ -1561,27 +1750,33 @@ func (s *Set) set(e entry, src Source, v staged) error {
 	return err
 }
 
+// updateCanceled returns the message of the error of what, an update such
+// as "Override of db.port", whose context was done, with error err, before
+// it could take updateMu: it applied nothing.
+func updateCanceled(what string, err error) string {
+	return "midflight: " + what + " stopped while waiting for another update, nothing applied: " + err.Error()
+}
+
 // change applies updates as one update (see apply), with one call of
 // updating, enqueues its notification and reports the new queue depth.
 // The updates are those of a flag, an override or its clearing (see set),
-// or of a Set.Update. It reports false and applies nothing if called by
-// code that an update runs (see updating). s.updateMu and s.mu must not
-// be held.
-func (s *Set) change(updates []layerUpdate) (applied, bool, error) {
-	var a applied
+// or of a Set.Update. It returns the error of apply as err. It applies
+// nothing and returns as wait the error of updating if it is called by
+// code that an update runs (ErrReentrant) or if ctx is done before it
+// takes updateMu (ctx.Err()). s.updateMu and s.mu must not be held.
+func (s *Set) change(ctx context.Context, updates []layerUpdate) (a applied, err, wait error) {
 	var seq uint64 // the notification of the change, 0 if none (see enqueue)
-	var err error
-	if s.updating(context.Background(), func() {
+	if wait = s.updating(ctx, func() {
 		if a, err = s.apply(updates, nil); err == nil {
 			seq = s.enqueue(a.changes, a.ops, false)
 		}
-	}) != nil { // only ErrReentrant, as the context is never done
-		return a, false, nil
+	}); wait != nil {
+		return a, nil, wait
 	}
 	if seq != 0 {
 		s.reportQueue()
 	}
-	return a, true, err
+	return a, err, nil
 }
 
 // refused reports whether the change of source src of e to v is refused
@@ -2073,8 +2268,9 @@ const maxIdleQueue = 64
 // When a run takes the whole queue, the queue restarts at the beginning of
 // its array, so the array does not grow while updates keep coming. The
 // startup notification is delivered alone: drain keeps its panics in
-// s.startErrs for awaitStartup, and logs and reports those of the other
-// runs (see Set.reportPanics).
+// s.startErrs for awaitStartup, unless awaitStartup stopped waiting for
+// them (s.startLeft), and logs and reports those of the other runs, and
+// those that awaitStartup left (see Set.reportPanics).
 //
 // After each run, drain counts every update of the run as delivered,
 // folded ones included. It ends the folding once delivery has caught up
@@ -2122,8 +2318,13 @@ func (s *Set) drain() {
 		clear(run)
 		s.queueMu.Lock()
 		s.run = run[:0]
+		left := false // the panics of startup, which no Init or Reload waits for
 		if startup {
-			s.startErrs = errs
+			if left = s.startLeft; left {
+				s.startLeft = false
+			} else {
+				s.startErrs = errs
+			}
 		}
 		s.delivered += uint64(updates)
 		if s.fold == nil && (!folded || s.head == len(s.queue)) {
@@ -2134,6 +2335,9 @@ func (s *Set) drain() {
 			s.progress = nil
 		}
 		s.queueMu.Unlock()
+		if left {
+			s.reportPanics(errors.Join(errs...), true)
+		}
 		s.reportQueue()
 	}
 }
@@ -2214,17 +2418,23 @@ func (s *Set) await(ctx context.Context, seq uint64) error {
 
 // awaitStartup waits for seq, the notification of the first successful
 // read (0 if there is none), and returns the panics its delivery
-// recovered.
-func (s *Set) awaitStartup(seq uint64) []error {
+// recovered. If ctx is done first, it returns ctx.Err() and records in
+// s.startLeft that no one waits for those panics, so that drain logs them
+// once it has delivered the notification. No lock of s may be held.
+func (s *Set) awaitStartup(ctx context.Context, seq uint64) ([]error, error) {
 	if seq == 0 {
-		return nil
+		return nil, nil
 	}
-	s.await(context.Background(), seq)
+	err := s.await(ctx, seq)
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
+	if err != nil && s.delivered < seq { // delivered meanwhile: its panics are kept
+		s.startLeft = true
+		return nil, err
+	}
 	errs := s.startErrs
 	s.startErrs = nil
-	return errs
+	return errs, nil
 }
 
 // Sync waits until the updates applied before it was called have been
@@ -2289,7 +2499,6 @@ type deliverer interface {
 // logged values (see Set.reportPanics). Init fails with those of startup;
 // those of other updates are logged.
 func (s *Set) notify(run []notification) []error {
-	l := s.logger()
 	startup := run[0].startup // alone in its run
 	var (
 		observed []entry         // the vars whose value changed
@@ -2314,12 +2523,12 @@ func (s *Set) notify(run []notification) []error {
 		for _, c := range list {
 			if !startup {
 				if c.kind != noChange {
-					if err := c.e.logChange(l, c); err != nil {
+					if err := c.e.logChange(s.logger(), c); err != nil {
 						errs = append(errs, err)
 					}
 				}
 				for _, h := range c.hidden {
-					if err := c.e.logHidden(l, h); err != nil {
+					if err := c.e.logHidden(s.logger(), h); err != nil {
 						errs = append(errs, err)
 					}
 				}
@@ -2361,7 +2570,7 @@ func (s *Set) notify(run []notification) []error {
 			}
 		}
 	}
-	if l.Enabled(context.Background(), LevelTrace) {
+	if l := s.logger(); l.Enabled(context.Background(), LevelTrace) {
 		keys := make([]string, len(observed))
 		for i, e := range observed {
 			keys[i] = e.common().key
@@ -2513,13 +2722,14 @@ func (s *Set) yamlOptions() yaml.Options {
 // yamlOptions returns the options of package yaml for the values of a Set,
 // the only way the root package configures package yaml: its key naming,
 // whether unknown keys are ignored or rejected, the alias expansion limit
-// in bytes (none if aliasLimit is 0), the deletion of map entries by null
-// that merging needs, the reading of Redacted values (see
+// in bytes (none if aliasLimit is 0), what a null does when merging (it
+// deletes a map entry and keeps the value below of a struct field, see
+// "Sources and precedence"), the reading of Redacted values (see
 // redactedUnmarshaler) and the rejection of integers written with leading
 // zeros (see leadingZeros).
 func yamlOptions(naming yaml.Naming, ignoreUnknown bool, aliasLimit int64) yaml.Options {
 	return yaml.JoinOptions(yaml.KeyNaming(naming), yaml.RejectUnknownKeys(!ignoreUnknown),
-		yamltext.WithAliasLimit(aliasLimit), yaml.DeleteNullMapEntries(true),
+		yamltext.WithAliasLimit(aliasLimit), yaml.DeleteNullMapEntries(true), yaml.SkipNullFields(true),
 		yaml.WithUnmarshalers(yaml.JoinUnmarshalers(redactedUnmarshaler, leadingZerosUnmarshaler)))
 }
 
@@ -2535,9 +2745,12 @@ type Info struct {
 	// Text is the current value as text, which every source of text reads
 	// back as the same value (see [Var.String]), or "" if the var is
 	// secret. Map entries are sorted by key, so the same value always has
-	// the same text. A map entry holding nil, which only the program gives
-	// (in a default or an override), is null in the text, which deletes the
-	// entry when read.
+	// the same text. A nil value, and a map entry holding nil, which only
+	// the program gives (in a default or an override), are null in the
+	// text: a source of text then sets nothing, a null field keeps the
+	// value below, and a null entry is deleted (see "Sources and
+	// precedence" in the package docs). A replace of [Tx.Apply] reads a
+	// null value back as nil.
 	Text string
 	// Source is the source of the current value. When several sources
 	// build the value of a struct or map var, Source and Origin name the
@@ -2631,23 +2844,21 @@ func (s *Set) unknownEnv() []string {
 // warnUnknownEnv logs at Warn each environment variable that the last
 // read of the environment found unknown (see unknownEnv).
 func (s *Set) warnUnknownEnv() {
-	l := s.logger()
-	if !l.Enabled(context.Background(), slog.LevelWarn) {
+	if !s.logger().Enabled(context.Background(), slog.LevelWarn) {
 		return
 	}
 	s.mu.Lock()
 	unknown := s.status.unknownEnv // never changed, only replaced
 	s.mu.Unlock()
 	for _, name := range unknown {
-		l.Warn("midflight: unknown environment variable, ignored", "var", name)
+		s.logger().Warn("midflight: unknown environment variable, ignored", "var", name)
 	}
 }
 
 // warnUnknownKeys logs at Warn each unknown key of the files in keys, with
 // its position and the message of the error it would have been.
 func (s *Set) warnUnknownKeys(keys []*Error) {
-	l := s.logger()
-	if len(keys) == 0 || !l.Enabled(context.Background(), slog.LevelWarn) {
+	if len(keys) == 0 || !s.logger().Enabled(context.Background(), slog.LevelWarn) {
 		return
 	}
 	for _, e := range keys {
@@ -2655,7 +2866,7 @@ func (s *Set) warnUnknownKeys(keys []*Error) {
 		if e.Key != "" {
 			args = append(args, "key", e.Key)
 		}
-		l.Warn("midflight: unknown key, ignored", append(args, "origin", e.Origin, "err", e.Err)...)
+		s.logger().Warn("midflight: unknown key, ignored", append(args, "origin", e.Origin, "err", e.Err)...)
 	}
 }
 

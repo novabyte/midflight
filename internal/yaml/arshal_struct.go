@@ -162,6 +162,7 @@ func makeStructArshaler(t reflect.Type) *arshaler {
 			var seenIdxs uintSet
 			checkDup := !uo.Flags.Get(yamlflags.AllowDuplicateKeys)
 			caseInsensitive := uo.Flags.Get(yamlflags.MatchCaseInsensitiveKeys)
+			skipNull := uo.Flags.Get(yamlflags.SkipNullFields)
 			// When trusted, the Decoder leaves duplicate keys to this loop.
 			// For the Decoder, a key without a custom tag that names a field
 			// exactly equals another key if and only if that key names the
@@ -234,6 +235,14 @@ func makeStructArshaler(t reflect.Type) *arshaler {
 				}
 				if trusted && !exact {
 					checkedIdxs.insert(uint(f.id))
+				}
+				if skipNull && dec.PeekKind() == yamltext.KindNull {
+					// The field keeps its value. This comes before the
+					// path to an embedded field allocates anything.
+					if _, err := dec.ReadToken(); err != nil {
+						return err
+					}
+					continue
 				}
 
 				unmarshal := f.fncs.unmarshal

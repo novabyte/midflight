@@ -81,6 +81,7 @@ const (
 	KeyNaming                // marshal or unmarshal; non-boolean flag
 	ReportUnknownKeys        // unmarshal only; non-boolean flag
 	DeleteNullMapEntries     // unmarshal only
+	SkipNullFields           // unmarshal only
 
 	maxArshalFlag
 )

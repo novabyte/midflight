@@ -277,9 +277,11 @@ func marshalEncode(out *yamltext.Encoder, in any, mo *yamlopts.Struct) error {
 //
 // An explicit YAML null ("null", "~", "Null", "NULL" or a node tagged
 // !!null) may be decoded into every supported Go value, and stores its
-// zero value. An empty node is a null too, but it leaves the Go value
-// unchanged (see "Empty values" in the package docs). Functions and
-// methods receive it as a null like any other node.
+// zero value, unless [DeleteNullMapEntries] or [SkipNullFields] says
+// otherwise for a map entry or a struct field. An empty node is a null
+// too, but it leaves the Go value unchanged (see "Empty values" in the
+// package docs). Functions and methods receive it as a null like any other
+// node, except where those options apply.
 //
 // Kinds are matched strictly: if the Go value type does not handle the
 // YAML kind (e.g. a YAML number into a Go string), this fails with a

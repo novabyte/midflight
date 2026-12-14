@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +38,8 @@ func isTextType(t reflect.Type) bool {
 // onto the value that ptr points to (see Var.start). If isText, the text
 // is the value, and empty text is nil for a pointer type. Otherwise the
 // text is YAML, such as 8080, true, 5s or [a, b], and must not be empty:
-// nothing, only comments, or an empty document.
+// nothing, only comments, or an empty document. Nor may it hold a merge
+// key (see isMergeKey).
 func unmarshalText(text string, ptr any, isText bool, opts yaml.Options) error {
 	if isText {
 		if text == "" && plainType(reflect.TypeOf(ptr).Elem()).Kind() == reflect.Pointer {
@@ -50,6 +53,11 @@ func unmarshalText(text string, ptr any, isText bool, opts yaml.Options) error {
 	}
 	if tok, err := yamltext.NewDecoder(strings.NewReader(text)).PeekToken(); err == io.EOF || err == nil && isEmptyNode(tok) {
 		return errors.New("empty value")
+	}
+	if strings.Contains(text, "<<") {
+		for range mergeKeys(strings.NewReader(text)) {
+			return errMergeKeyText
+		}
 	}
 	if err := yaml.Unmarshal([]byte(text), ptr, opts); err != nil {
 		if se, ok := errors.AsType[*yaml.SemanticError](err); ok {
@@ -107,6 +115,44 @@ func yamlHint(err error) string {
 		}
 	}
 	return ""
+}
+
+// The errors of a merge key (see isMergeKey), in a file and in text. They
+// replace the error of an unknown key "<<", or the "<<" entry of a map,
+// that would leave out the merged keys.
+var (
+	errMergeKey     = errors.New("merge keys (<<) are not YAML 1.2; repeat the keys, or split the config into several files")
+	errMergeKeyText = errors.New("merge keys (<<) are not YAML 1.2; repeat the keys")
+)
+
+// isMergeKey reports whether tok, a mapping key, is a merge key of YAML
+// 1.1: a plain << that is untagged or tagged !!merge. YAML 1.2 reads it
+// as the string "<<", as it does a quoted '<<'.
+func isMergeKey(tok yamltext.Token) bool {
+	tag := tok.Tag()
+	return tok.Kind() == yamltext.KindString && tok.Style() == yamltext.StylePlain &&
+		(tag == "" || tag == "tag:yaml.org,2002:merge") && tok.String() == "<<"
+}
+
+// mergeKeys returns the positions of the merge keys (see isMergeKey) of
+// the YAML read from r. It does not expand aliases, so a merge key in an
+// anchored node is found once, where it is written, and allows duplicate
+// keys, so that two merge keys of a mapping are both found. It stops at
+// the first other error, which the caller reports when it reads the YAML.
+func mergeKeys(r io.Reader) iter.Seq[yamltext.Position] {
+	return func(yield func(yamltext.Position) bool) {
+		dec := yamltext.NewDecoder(r, yamltext.ExpandAliases(false), yamltext.AllowDuplicateKeys(true))
+		for {
+			kind, n := dec.StackIndex(dec.StackDepth())
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return
+			}
+			if kind == yamltext.KindBeginMapping && n%2 == 0 && isMergeKey(tok) && !yield(dec.TokenPosition()) {
+				return
+			}
+		}
+	}
 }
 
 // syntaxHint returns the hint that the help of a var of type T shows
@@ -212,9 +258,31 @@ func leadingZeros(text string) string {
 	return fmt.Sprintf("leading zeros: use %s0o%s for octal or %s%s", sign, digits, sign, digits)
 }
 
+// isBoolType reports whether a value of type t is a bool read from text
+// with boolText: a bool type, also behind pointers or in a Redacted, that
+// is not read with its own methods (see hasMethods).
+func isBoolType(t reflect.Type) bool {
+	t = unwrapType(t)
+	return t.Kind() == reflect.Bool && !hasMethods(t)
+}
+
+// boolText returns text, the text of a bool (see isBoolType) from a
+// source other than the files, with the forms of strconv.ParseBool that
+// YAML does not read as a bool (1, 0, t, f, T and F) written as true or
+// false, so that a flag such as -debug=1 works. Spaces and line breaks
+// around them are ignored, as YAML ignores them. Any other text is
+// returned as it is.
+func boolText(text string) string {
+	if b, err := strconv.ParseBool(strings.Trim(text, " \t\r\n")); err == nil {
+		return strconv.FormatBool(b)
+	}
+	return text
+}
+
 // isSimpleList reports whether t is a list of simple values (numbers,
-// booleans, strings and text types), which text may write as items
-// separated by commas (see Var.parseList).
+// booleans, strings and text types), which the text of the environment
+// and of patches may write as items separated by commas, and a flag as
+// one item (see Var.parseList).
 func isSimpleList(t reflect.Type) bool {
 	if t.Kind() != reflect.Slice || hasMethods(t) {
 		return false
@@ -239,25 +307,42 @@ func repeats(t reflect.Type) bool {
 	return t.Kind() == reflect.Slice && t.Elem().Kind() != reflect.Uint8 && !hasMethods(t)
 }
 
-// isNull reports whether text, trimmed of spaces, is the YAML null, which
-// is no list rather than a list of one item.
+// isNull reports whether text is a YAML null and nothing else: null,
+// Null, NULL, ~ or a node tagged !!null, with or without spaces, comments
+// and document markers. Read from the environment, a flag or Tx.Patch,
+// such text sets nothing (see base.nullText). Elsewhere, as in the replace
+// of Tx.Apply, it is no list rather than a list of one item, and a nil
+// KeyValues. Empty text, or only comments, is no null (see unmarshalText).
 func isNull(text string) bool {
-	switch strings.TrimSpace(text) {
-	case "null", "Null", "NULL", "~":
-		return true
+	if !strings.ContainsAny(text, "nN~!") { // every null holds one, in a word or a tag
+		return false
 	}
-	return false
+	dec := yamltext.NewDecoder(strings.NewReader(text))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != yamltext.KindNull || isEmptyNode(tok) {
+		return false
+	}
+	_, err = dec.ReadToken()
+	return err == io.EOF
 }
 
+// nullText reports whether text, given to the var b by the environment,
+// a flag or Tx.Patch, sets nothing: it is a YAML null (see isNull), and b
+// is not read from text as it is, as a string var takes "null" as it is
+// (see isText). The source then gives b no value, and the one below
+// applies (see "Sources and precedence" in the package docs).
+func (b *base) nullText(text string) bool { return !b.isText && isNull(text) }
+
 // parseList reads a list of simple values of type T (see isSimpleList)
-// from text as items separated by commas. Each item, trimmed of spaces,
-// is read as the text of one value (see unmarshalText). An empty item is
-// an error. If brackets, so is an item that starts with "[" but holds no
-// "]", or that holds a quote: it comes from a YAML list with a typo
-// rather than from a value such as an IPv6 address with a port.
-func parseList[T any](text string, opts yaml.Options, brackets bool) (T, error) {
+// from text as items separated by commas, or as a single item if one (the
+// text of a flag). Each item, trimmed of spaces, is read as the text of
+// one value (see unmarshalText). An empty item is an error. If brackets,
+// so is an item that starts with "[" but holds no "]", or that holds a
+// quote: it comes from a YAML list with a typo rather than from a value
+// such as an IPv6 address with a port.
+func parseList[T any](text string, opts yaml.Options, brackets, one bool) (T, error) {
 	var v T
-	rv, err := parseItems(text, reflect.TypeFor[T](), opts, brackets)
+	rv, err := parseItems(text, reflect.TypeFor[T](), opts, brackets, one)
 	if err != nil {
 		return v, err
 	}
@@ -266,21 +351,24 @@ func parseList[T any](text string, opts yaml.Options, brackets bool) (T, error) 
 }
 
 // parseItems is parseList for a list of type t, or a Redacted of one.
-func parseItems(text string, t reflect.Type, opts yaml.Options, brackets bool) (reflect.Value, error) {
+func parseItems(text string, t reflect.Type, opts yaml.Options, brackets, one bool) (reflect.Value, error) {
 	if e := redactedElem(t); e != nil {
-		rv, err := parseItems(text, e, opts, brackets)
+		rv, err := parseItems(text, e, opts, brackets, one)
 		if err != nil {
 			return rv, err
 		}
 		return reflect.ValueOf(redactValue(t, rv)), nil
 	}
-	items := strings.Split(text, ",")
+	items := []string{text}
+	if !one {
+		items = strings.Split(text, ",")
+	}
 	rv := reflect.MakeSlice(t, len(items), len(items))
 	elemText := isTextType(t.Elem())
 	for i, item := range items {
 		item = strings.TrimSpace(item)
 		if item == "" {
-			return reflect.Value{}, fmt.Errorf("item %d of the list is empty (a list is [a, b] or a, b)", i+1)
+			return reflect.Value{}, fmt.Errorf("item %d of the list is empty", i+1)
 		}
 		if brackets && (strings.HasPrefix(item, "[") && !strings.Contains(item, "]") || strings.ContainsAny(item, `"'`)) {
 			return reflect.Value{}, fmt.Errorf("item %d of the list looks like part of a YAML list", i+1)
@@ -311,9 +399,9 @@ func syntaxError(text string) error {
 
 // appendItems returns the list v followed by the items of more, for the
 // occurrences of a repeated flag (see repeats). For Redacted values, it
-// appends the lists they hold. The result is nil only if both are, as a
-// nil list is the null of an occurrence: [] after null gives the empty
-// list, as [] alone does.
+// appends the lists they hold. The result is nil only if both are, so
+// that [] gives the empty list. An occurrence that is null gives no list,
+// as the flag leaves it out (see flagValue.Set).
 func appendItems[T any](v, more T) T {
 	a, b := reflect.ValueOf(reveal(v)), reflect.ValueOf(reveal(more))
 	items := reflect.AppendSlice(a, b)
@@ -409,6 +497,31 @@ func cloneFunc[T any](r *valueFuncs) func(T) T {
 		var c T
 		reflect.ValueOf(&c).Elem().Set(cp(reflect.ValueOf(&v).Elem(), seen))
 		return c
+	}
+}
+
+// typedClone returns the clone of the Var[any] of a field bound from its
+// usage tag, whose values have the type typ, not an interface (see
+// Var.typ): it copies the typ that a value holds as cloneFunc would. It
+// returns nil if typ needs no copy, so that Var.Load returns its values
+// without copying or allocating.
+func typedClone(r *valueFuncs, typ reflect.Type) func(any) any {
+	r = r.orNone()
+	cp := r.copyFuncOf(typ)
+	if cp == nil {
+		return nil
+	}
+	pointers := hasPointers(typ, map[reflect.Type]bool{})
+	return func(v any) any {
+		x := reflect.ValueOf(v)
+		if !x.IsValid() {
+			return v
+		}
+		var seen map[uintptr]reflect.Value // only pointers need it
+		if pointers {
+			seen = make(map[uintptr]reflect.Value)
+		}
+		return cp(x, seen).Interface()
 	}
 }
 
@@ -1134,7 +1247,8 @@ func merges(t reflect.Type) bool {
 // entries of maps sorted by key, so that the text of a value never
 // changes.
 func formatText[T any](v T, isText bool, opts yaml.Options) string {
-	// Nil slices and maps are null, which reads back as nil; [] or {}
+	// Nil slices and maps are null, which reads back as nil (in a
+	// replace of Tx.Apply; other sources read it as no value); [] or {}
 	// would read back empty and count as a change.
 	b, err := yaml.Marshal(v, opts, yamltext.FlowStyle(true), yaml.Deterministic(true),
 		yaml.FormatNilSliceAsNull(true), yaml.FormatNilMapAsNull(true))

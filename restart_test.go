@@ -113,7 +113,7 @@ func TestRestartCheckOverrides(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := lo.Override(20, "admin"); err != nil {
+		if err := lo.Override(t.Context(), 20, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		// The running values (min 20, max 50) pass. Those of a restart,
@@ -123,7 +123,7 @@ func TestRestartCheckOverrides(t *testing.T) {
 		wantValue(t, lo, 20, SourceOverride)
 		wantValue(t, hi, 50, SourceFile)
 
-		if err := lo.ClearOverride("admin"); err != nil {
+		if err := lo.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 10, SourceFile)
@@ -152,11 +152,11 @@ func TestRestartCheckOverrides(t *testing.T) {
 		// A restart loses the override, so its values (min 10, max 30) do
 		// not depend on it. Only the running ones (min 40, max 50) are
 		// checked.
-		if err := lo.Override(40, "admin"); err != nil {
+		if err := lo.Override(t.Context(), 40, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 40, SourceOverride)
-		wantError(t, lo.Override(60, "admin"), `midflight: min exceeds max (read min from override "admin"`)
+		wantError(t, lo.Override(t.Context(), 60, "admin"), `midflight: min exceeds max (read min from override "admin"`)
 		wantValue(t, lo, 40, SourceOverride)
 		if err := s.Reload(t.Context()); err != nil {
 			t.Fatal(err)
@@ -170,7 +170,7 @@ func TestRestartCheckOverrides(t *testing.T) {
 		t.Parallel()
 		path := writeFile(t, "min: 10\nmax: 50\n")
 		s, lo, _ := setup(t, path, false)
-		if err := lo.Override(20, "deploy"); err != nil {
+		if err := lo.Override(t.Context(), 20, "deploy"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Init(t.Context()); err != nil {
@@ -178,7 +178,7 @@ func TestRestartCheckOverrides(t *testing.T) {
 		}
 		// The program makes the override again before the next Init, so a
 		// restart keeps it even after it is cleared.
-		if err := lo.ClearOverride("admin"); err != nil {
+		if err := lo.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 10, SourceFile)
@@ -190,7 +190,7 @@ func TestRestartCheckOverrides(t *testing.T) {
 		if err := s.Reload(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := lo.Override(20, "deploy"); err != nil {
+		if err := lo.Override(t.Context(), 20, "deploy"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 20, SourceOverride)
@@ -234,7 +234,7 @@ func TestRestartOnly(t *testing.T) {
 	if got := strings.Count(logs.String(), "restart required"); got != 1 || !strings.Contains(logs.String(), want) {
 		t.Errorf("logs:\n%s", logs.String())
 	}
-	wantError(t, port.Override(1, "admin"), "midflight: port: restart-only: its value changes only on restart (see midflight.Dynamic)")
+	wantError(t, port.Override(t.Context(), 1, "admin"), "midflight: port: restart-only: its value changes only on restart (see midflight.Dynamic)")
 	if err := clearKey(s, "port", "admin"); err != nil { // no override: nothing to refuse
 		t.Errorf("ClearOverride without an override: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestRestartOnlyBeforeRead(t *testing.T) {
 	if err := flags.Set("port", "82"); err != nil {
 		t.Fatalf("flag after a failed Init: %v", err)
 	}
-	if err := host.Override("b", "deploy"); err != nil {
+	if err := host.Override(t.Context(), "b", "deploy"); err != nil {
 		t.Fatalf("override after a failed Init: %v", err)
 	}
 	wantValue(t, port, 80, SourceDefault)
@@ -286,7 +286,7 @@ func TestRestartOnlyBeforeRead(t *testing.T) {
 	wantValue(t, port, 82, SourceFlag) // the flag wins, and is now fixed
 	wantValue(t, host, "b", SourceOverride)
 	wantError(t, flags.Set("port", "83"), "midflight: -port: flags are read once, by Init")
-	wantError(t, host.Override("c", "admin"), "restart-only")
+	wantError(t, host.Override(t.Context(), "c", "admin"), "restart-only")
 }
 
 // TestRestartOnlyRefusedFirst checks that a change to a restart-only var is
@@ -311,7 +311,7 @@ func TestRestartOnlyRefusedFirst(t *testing.T) {
 		src    Source
 		origin string
 	}{
-		{"Var.Override, invalid value", port.Override(5000, "admin"), SourceOverride, "admin"},
+		{"Var.Override, invalid value", port.Override(t.Context(), 5000, "admin"), SourceOverride, "admin"},
 		{"Tx.Patch, invalid text", patch(s, "port", "x", "http"), SourceOverride, "http"},
 		{"Tx.Patch, invalid value", patch(s, "port", "5000", "http"), SourceOverride, "http"},
 	} {
@@ -341,13 +341,13 @@ func TestRestartOnlyNoOpClear(t *testing.T) {
 	s := New(WithLogger(discard), WithMetricsHooks(r.metrics()))
 	port := s.Define("port", 80, "")
 	host := s.Define("host", "a", "")
-	if err := host.Override("b", "deploy"); err != nil {
+	if err := host.Override(t.Context(), "b", "deploy"); err != nil {
 		t.Fatal(err)
 	}
-	if err := host.ClearOverride("deploy"); err != nil { // before Init: allowed
+	if err := host.ClearOverride(t.Context(), "deploy"); err != nil { // before Init: allowed
 		t.Fatal(err)
 	}
-	if err := host.Override("c", "deploy"); err != nil {
+	if err := host.Override(t.Context(), "c", "deploy"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Init(t.Context()); err != nil {
@@ -355,7 +355,7 @@ func TestRestartOnlyNoOpClear(t *testing.T) {
 	}
 	calls := 0
 	port.Observe(context.Background(), func(Change[int]) { calls++ })
-	if err := port.ClearOverride("admin"); err != nil {
+	if err := port.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Errorf("Var.ClearOverride: %v", err)
 	}
 	if err := clearKey(s, "port", "admin"); err != nil {
@@ -406,13 +406,19 @@ func TestRestartOnlyInitRace(t *testing.T) {
 		src    Source
 		reject string // the metric, empty if the change is not refused as restart-only
 	}{
-		{"Var.Override", false, func(s *Set, flags *flag.FlagSet, port *Var[int]) error { return port.Override(81, "admin") },
+		{"Var.Override", false, func(s *Set, flags *flag.FlagSet, port *Var[int]) error {
+			return port.Override(context.Background(), 81, "admin")
+		},
 			80, SourceDefault, "port/override/restart_only"},
 		{"flag", false, func(s *Set, flags *flag.FlagSet, port *Var[int]) error { return flags.Set("port", "81") },
 			80, SourceDefault, ""},
-		{"Var.ClearOverride", true, func(s *Set, flags *flag.FlagSet, port *Var[int]) error { return port.ClearOverride("admin") },
+		{"Var.ClearOverride", true, func(s *Set, flags *flag.FlagSet, port *Var[int]) error {
+			return port.ClearOverride(context.Background(), "admin")
+		},
 			79, SourceOverride, "port/override/restart_only"},
-		{"no-op clear", false, func(s *Set, flags *flag.FlagSet, port *Var[int]) error { return port.ClearOverride("admin") },
+		{"no-op clear", false, func(s *Set, flags *flag.FlagSet, port *Var[int]) error {
+			return port.ClearOverride(context.Background(), "admin")
+		},
 			80, SourceDefault, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -427,7 +433,7 @@ func TestRestartOnlyInitRace(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tt.early {
-				if err := port.Override(79, "deploy"); err != nil {
+				if err := port.Override(t.Context(), 79, "deploy"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -450,7 +456,7 @@ func TestRestartOnlyInitRace(t *testing.T) {
 				t.Errorf("status %+v", st)
 			}
 			if !tt.early { // no override left behind to clear
-				if err := port.ClearOverride("admin"); err != nil {
+				if err := port.ClearOverride(t.Context(), "admin"); err != nil {
 					t.Errorf("ClearOverride: %v", err)
 				}
 			}
@@ -474,7 +480,7 @@ func TestRestartOnlyInitRace(t *testing.T) {
 		s = New(WithLogger(textLogger(&logs, false)), hook)
 		limit := s.Define("limit", 1, "", Dynamic())
 		loadFirst()
-		if err := limit.Override(2, "admin"); err != nil {
+		if err := limit.Override(t.Context(), 2, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		syncSet(t, s)

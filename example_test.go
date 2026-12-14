@@ -87,10 +87,10 @@ func ExampleVar_Observe() {
 	// waits for them, so this observer sees each value. Without it, a busy
 	// observer may see only the latest of several changes.
 	ctx := context.Background()
-	limit.Override(20, "admin")
+	limit.Override(ctx, 20, "admin")
 	cfg.Sync(ctx)
-	limit.Override(20, "ops") // same value, new origin: no call
-	limit.ClearOverride("admin")
+	limit.Override(ctx, 20, "ops") // same value, new origin: no call
+	limit.ClearOverride(ctx, "admin")
 	cfg.Sync(ctx)
 	// Output:
 	// limit: 10
@@ -152,7 +152,7 @@ func ExampleSet_OnOverride() {
 			fmt.Printf("%s sends: %s\n", from.name, describe(ops))
 			// A real cluster needs an encrypted transport: the ops of a
 			// secret var hold its value.
-			err := to.cfg.Update("peer:"+from.name, func(tx *midflight.Tx) error {
+			err := to.cfg.Update(context.Background(), "peer:"+from.name, func(tx *midflight.Tx) error {
 				for _, op := range ops {
 					tx.Apply(op)
 				}
@@ -181,9 +181,9 @@ func ExampleSet_OnOverride() {
 		}
 	}
 
-	a.limit.Override(20, "admin")
+	a.limit.Override(context.Background(), 20, "admin")
 	sync()
-	err := b.cfg.Update("admin", func(tx *midflight.Tx) error {
+	err := b.cfg.Update(context.Background(), "admin", func(tx *midflight.Tx) error {
 		tx.Patch("db", "{port: 6432}")
 		tx.ClearOverride("limit") // received from a, but still sent
 		return nil
@@ -215,15 +215,15 @@ func ExampleSet_Overrides() {
 		return cfg, limit, tags
 	}
 	running, limit, tags := newNode()
-	limit.Override(20, "admin")
-	tags.Override([]string{"a", "b,c"}, "admin")
+	limit.Override(context.Background(), 20, "admin")
+	tags.Override(context.Background(), []string{"a", "b,c"}, "admin")
 
 	ops := running.Overrides() // send them encrypted in a real cluster
 	for _, op := range ops {
 		fmt.Printf("%s = %s\n", op.Key, op.Text)
 	}
 	joined, limit, tags := newNode()
-	err := joined.Update("peer:running", func(tx *midflight.Tx) error {
+	err := joined.Update(context.Background(), "peer:running", func(tx *midflight.Tx) error {
 		for _, op := range ops {
 			tx.Apply(op)
 		}
@@ -255,8 +255,8 @@ func ExampleSet_Observe() {
 	cfg.Observe(context.Background(), func(snap *midflight.Snapshot) {
 		fmt.Printf("connect to %s:%d\n", host.In(snap), port.In(snap))
 	}, host, port)
-	limit.Override(50, "admin") // not watched: no call
-	port.Override(6432, "admin")
+	limit.Override(context.Background(), 50, "admin") // not watched: no call
+	port.Override(context.Background(), 6432, "admin")
 	cfg.Sync(context.Background())
 	// Output:
 	// connect to localhost:5432
@@ -284,10 +284,10 @@ func ExampleSet_Observe_group() {
 		fmt.Printf("pool %d-%d, %d requests per second each\n", p.MinConns, p.MaxConns, limit.In(snap)/p.MaxConns)
 	}, pool, limit)
 	ctx := context.Background()
-	level.Override("debug", "admin") // not watched: no call
-	pool.Var(&def.MaxConns).Override(20, "admin")
+	level.Override(ctx, "debug", "admin") // not watched: no call
+	pool.Var(&def.MaxConns).Override(ctx, 20, "admin")
 	cfg.Sync(ctx) // without it, one call may see both updates
-	limit.Override(400, "admin")
+	limit.Override(ctx, 400, "admin")
 	cfg.Sync(ctx)
 	// Output:
 	// pool 2-10, 10 requests per second each
@@ -308,7 +308,7 @@ func ExampleSet_Sync() {
 	var limiter atomic.Int64 // a limiter's rate, set by the observer
 	limit.Observe(context.Background(), func(c midflight.Change[int]) { limiter.Store(int64(c.Value)) })
 
-	if err := limit.Override(20, "admin"); err != nil {
+	if err := limit.Override(context.Background(), 20, "admin"); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("limit:", limit.Load()) // applied
@@ -333,7 +333,7 @@ func ExampleSet_Snapshot() {
 	}
 
 	before := cfg.Snapshot()
-	port.Override(6432, "admin")
+	port.Override(context.Background(), 6432, "admin")
 	after := cfg.Snapshot()
 	fmt.Printf("%s:%d\n", host.In(before), port.In(before))
 	fmt.Printf("%s:%d\n", host.In(after), port.In(after))
@@ -357,7 +357,7 @@ func ExampleSet_Check() {
 		log.Fatal(err)
 	}
 
-	fmt.Println(hi.Override(1, "admin"))
+	fmt.Println(hi.Override(context.Background(), 1, "admin"))
 	fmt.Println(lo.Load(), hi.Load())
 	// Output:
 	// midflight: pool.min (2) exceeds pool.max (1) (read pool.max from override "admin")
@@ -390,7 +390,7 @@ func ExampleSet_Check_restart() {
 	if err := cfg.Init(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	if err := lo.Override(4, "admin"); err != nil {
+	if err := lo.Override(context.Background(), 4, "admin"); err != nil {
 		log.Fatal(err)
 	}
 
@@ -426,8 +426,8 @@ func ExampleSet_Update() {
 		fmt.Println("connect to", host.In(s), "as", name.In(s))
 	}, host, name)
 
-	fmt.Println(host.Override("db-2.internal", "admin"))
-	err := cfg.Update("admin", func(tx *midflight.Tx) error {
+	fmt.Println(host.Override(context.Background(), "db-2.internal", "admin"))
+	err := cfg.Update(context.Background(), "admin", func(tx *midflight.Tx) error {
 		tx.Override(host, "db-2.internal")
 		tx.Override(name, "db-2.internal")
 		return nil
@@ -472,16 +472,71 @@ func ExampleGroup_Check() {
 		log.Fatal(err)
 	}
 
-	fmt.Println(pool.Var(&def.MaxConns).Override(1, "admin"))
+	fmt.Println(pool.Var(&def.MaxConns).Override(context.Background(), 1, "admin"))
 	fmt.Printf("%+v\n", pool.Load())
 	// Output:
 	// midflight: pool: min_conns (2) exceeds max_conns (1) (read pool.max_conns from override "admin")
 	// {MinConns:2 MaxConns:10}
 }
 
+// Section gives a section of a config tree bound by one Bind a group of
+// its own, here to check it. Its Check reads only the section, so its
+// errors start with the key of the section, and are redacted only if the
+// section has a secret field: the error of the matchmaker shows its
+// message, although the tree holds secrets in other sections.
+func ExampleGroup_Section() {
+	type SessionConfig struct { // in the packages that use them
+		EncryptionKey string `yaml:"encryption_key" usage:"Session encryption key."`
+	}
+	type MatchmakerConfig struct {
+		MaxTickets   int `yaml:"max_tickets" usage:"Most tickets per session."`
+		MaxIntervals int `yaml:"max_intervals" usage:"Intervals before a ticket expires."`
+	}
+	type SatoriConfig struct {
+		URL    string                     `yaml:"url" usage:"Satori URL."`
+		APIKey midflight.Redacted[string] `yaml:"api_key" usage:"Satori API key."`
+	}
+	type Config struct {
+		Session    SessionConfig     `yaml:"session" usage:"Sessions."`
+		Matchmaker *MatchmakerConfig `yaml:"matchmaker" usage:"Matchmaker."`
+		Satori     *SatoriConfig     `yaml:"satori" usage:"Satori integration."`
+	}
+	flags := flag.NewFlagSet("server", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := &Config{Session: SessionConfig{EncryptionKey: "defaultkey"}, Matchmaker: &MatchmakerConfig{MaxTickets: 3, MaxIntervals: 2}}
+	root := cfg.Bind("", def, midflight.Field(&def.Session.EncryptionKey, "", midflight.Secret()))
+
+	matchmaker := root.Section(def.Matchmaker) // a *Group[MatchmakerConfig]
+	matchmaker.Check(func(m MatchmakerConfig) error {
+		if m.MaxTickets < 1 {
+			return fmt.Errorf("max_tickets (%d) must be at least 1", m.MaxTickets)
+		}
+		return nil
+	})
+	satori := root.Section(def.Satori) // Bind set the nil section pointer
+	satori.Check(func(s SatoriConfig) error {
+		if (s.URL == "") != (s.APIKey.Reveal() == "") {
+			return errors.New("url and api_key must be set together")
+		}
+		return nil
+	})
+	if err := flags.Parse([]string{"-matchmaker.max_tickets", "0", "-satori.url", "https://satori.example"}); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(cfg.Init(context.Background()))
+	// Output:
+	// midflight: matchmaker: max_tickets (0) must be at least 1 (read matchmaker.max_tickets from flag "-matchmaker.max_tickets")
+	// midflight: satori: check failed (redacted, as it read the secret satori.api_key) (read satori.url from flag "-satori.url")
+}
+
 // An application can serve its own endpoint to read and change values,
 // behind its own authentication. Set.Update changes a var by key, from
-// text, with "http" as the origin. Only Dynamic vars can change.
+// text, with "http" as the origin, and the text null clears the override.
+// Only Dynamic vars can change. The context of the request bounds the
+// wait for other updates, and no update waits for a reload that reads the
+// files. The handler may send the errors to the client: they never show
+// the value of a secret var, nor do those of the Set checks that read one
+// with In.
 func Example_handler() {
 	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
 	cfg.Define("server.port", 8080, "HTTP listen port", midflight.Between(1, 65535))
@@ -519,7 +574,7 @@ func Example_handler() {
 		if err == nil {
 			// The body is the value: drop the line break that clients such
 			// as curl --data-binary @file may send.
-			err = cfg.Update("http", func(tx *midflight.Tx) error {
+			err = cfg.Update(r.Context(), "http", func(tx *midflight.Tx) error {
 				tx.Patch(r.PathValue("key"), strings.TrimRight(string(text), "\r\n"))
 				return nil
 			})
@@ -531,7 +586,7 @@ func Example_handler() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /config/{key}", func(w http.ResponseWriter, r *http.Request) {
-		err := cfg.Update("http", func(tx *midflight.Tx) error {
+		err := cfg.Update(r.Context(), "http", func(tx *midflight.Tx) error {
 			tx.ClearOverride(r.PathValue("key"))
 			return nil
 		})
@@ -548,6 +603,8 @@ func Example_handler() {
 		httptest.NewRequest("PUT", "/config/server.limit", strings.NewReader("0")),
 		httptest.NewRequest("PUT", "/config/server.limt", strings.NewReader("50")),
 		httptest.NewRequest("PUT", "/config/server.port", strings.NewReader("9090")),
+		httptest.NewRequest("GET", "/config", nil),
+		httptest.NewRequest("PUT", "/config/server.limit", strings.NewReader("null")),
 		httptest.NewRequest("GET", "/config", nil),
 	} {
 		w := httptest.NewRecorder()
@@ -566,6 +623,43 @@ func Example_handler() {
 	// api.token = [secret], from default
 	// server.limit = 50, from override (http)
 	// server.port = 8080, from default
+	// PUT /config/server.limit: 204
+	// GET /config: 200
+	// api.token = [secret], from default
+	// server.limit = 100, from default
+	// server.port = 8080, from default
+}
+
+// SetLogger swaps in a logger that the program builds from its
+// configuration, once Init has read it. Here the log level is a Dynamic
+// var, which an observer applies to the handler. The new logger writes
+// the change of the level, which is logged before the observers run.
+func ExampleSet_SetLogger() {
+	cfg := midflight.New() // until SetLogger, Warn and Error records go to slog.Default
+	level := cfg.Define("log.level", slog.LevelInfo, "log level", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	var lv slog.LevelVar
+	level.Observe(context.Background(), func(c midflight.Change[slog.Level]) { lv.Set(c.Value) })
+	cfg.SetLogger(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &lv,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		}})))
+	if err := level.Override(context.Background(), slog.LevelDebug, "admin"); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Sync(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(lv.Level())
+	// Output:
+	// level=INFO msg="midflight: value changed" key=log.level value=DEBUG source=override origin=admin
+	// DEBUG
 }
 
 // Status lets a health check tell whether the configuration is up to
@@ -659,9 +753,9 @@ func ExampleMetricsHooks() {
 		}
 	})
 
-	limit.Override(20, "admin")
-	limit.Override(500, "admin") // rejected
-	limit.Override(60, "admin")  // applied; the observer panics
+	limit.Override(context.Background(), 20, "admin")
+	limit.Override(context.Background(), 500, "admin") // rejected
+	limit.Override(context.Background(), 60, "admin")  // applied; the observer panics
 	cfg.Reload(context.Background())
 	cfg.Sync(context.Background()) // changes are reported on delivery
 	fmt.Println("reads:", reads.String())
@@ -705,7 +799,7 @@ func ExampleDynamic() {
 		log.Fatal(err)
 	}
 	fmt.Println(port.Load(), limit.Load(), port.Info().RestartRequired)
-	fmt.Println(port.Override(9091, "admin"))
+	fmt.Println(port.Override(context.Background(), 9091, "admin"))
 	// Output:
 	// 8080 20 true
 	// midflight: port: restart-only: its value changes only on restart (see midflight.Dynamic)
@@ -769,10 +863,10 @@ func ExampleVarOption() {
 		log.Fatal(err)
 	}
 
-	fmt.Println(workers.Override(0, "admin"))
-	fmt.Println(timeout.Override(-time.Second, "admin"))
-	fmt.Println(ratio.Override(0, "admin"))
-	fmt.Println(window.Override(0, "admin"), window.Load())
+	fmt.Println(workers.Override(context.Background(), 0, "admin"))
+	fmt.Println(timeout.Override(context.Background(), -time.Second, "admin"))
+	fmt.Println(ratio.Override(context.Background(), 0, "admin"))
+	fmt.Println(window.Override(context.Background(), 0, "admin"), window.Load())
 	// Output:
 	// midflight: Define("burst"): Between(int) given to a var of type float64; write Between(1.0, 10.0)
 	// midflight: workers: 0 is not positive
@@ -798,7 +892,8 @@ func ExampleUpdater() {
 				return nil
 			case msg := <-messages:
 				key, value, _ := strings.Cut(msg, "=")
-				err := s.Update("queue", func(tx *midflight.Tx) error {
+				// A message taken from the queue is applied, even as ctx ends.
+				err := s.Update(context.Background(), "queue", func(tx *midflight.Tx) error {
 					tx.Patch(key, value)
 					return nil
 				})
@@ -824,8 +919,9 @@ func ExampleUpdater() {
 	// 50
 }
 
-// Bind makes a var of each field of a package's config struct, so the
-// package does not need to import midflight.
+// Bind makes a var of each setting of a package's config struct, so the
+// package does not need to import midflight. Field gives each field its
+// usage and options.
 func ExampleSet_Bind() {
 	type DBConfig struct { // in the package that uses it
 		URL      string `yaml:"url"`
@@ -846,7 +942,7 @@ func ExampleSet_Bind() {
 	if err := cfg.Init(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	if err := db.Var(&def.Timeout).Override(time.Second, "admin"); err != nil {
+	if err := db.Var(&def.Timeout).Override(context.Background(), time.Second, "admin"); err != nil {
 		log.Fatal(err)
 	}
 	cfg.Sync(context.Background())
@@ -858,37 +954,147 @@ func ExampleSet_Bind() {
 
 // Bind reads usage tags: each field with one becomes a var with the tag
 // as its usage. Field with an empty usage adds options without repeating
-// the text. A field tagged yaml:"-" is not a setting.
+// the text. A field tagged yaml:"-" is not a setting. A field whose type
+// is a struct, or a pointer to one, is a section: its fields are settings
+// under its key, and its usage tag is its heading in the help.
 func ExampleSet_Bind_tags() {
+	type PoolSizes struct {
+		Min int `usage:"fewest open connections"`
+		Max int `usage:"most open connections"`
+	}
 	type DBConfig struct { // in the package that uses it
-		URL      string        `yaml:"url" usage:"database URL"`
-		MaxConns int           `usage:"most open connections"`
-		Timeout  time.Duration `usage:"query timeout"`
-		DSN      string        `yaml:"-"` // derived from URL by the package
+		URL     string        `yaml:"url" usage:"database URL"`
+		Timeout time.Duration `usage:"query timeout"`
+		Pool    *PoolSizes    `usage:"Connection pool."`
+		DSN     string        `yaml:"-"` // derived from URL by the package
 	}
 	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
 	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
-	def := DBConfig{URL: "postgres://localhost/app", MaxConns: 10, Timeout: 5 * time.Second}
+	def := DBConfig{URL: "postgres://localhost/app", Timeout: 5 * time.Second, Pool: &PoolSizes{Max: 10}}
 	db := cfg.Bind("db", &def,
 		midflight.Field(&def.Timeout, "", midflight.Positive(), midflight.Dynamic()),
+		midflight.Field(&def.Pool.Max, "", midflight.Positive()),
 	)
 	cfg.PrintDefaults(os.Stdout)
-	if err := flags.Parse([]string{"-db.max_conns", "20"}); err != nil {
+	if err := flags.Parse([]string{"-db.pool.max", "20"}); err != nil {
 		log.Fatal(err)
 	}
 	if err := cfg.Init(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%+v\n", db.Load())
+	c := db.Load()
+	fmt.Printf("%+v %+v\n", c.Timeout, *c.Pool)
 	// Output:
 	// db:
-	//   -db.max_conns int
-	//     	most open connections (default 10)
 	//   -db.timeout duration
 	//     	query timeout (default 5s; dynamic)
 	//   -db.url string
 	//     	database URL (default "postgres://localhost/app")
-	// {URL:postgres://localhost/app MaxConns:20 Timeout:5s DSN:}
+	//
+	// db.pool: Connection pool.
+	//   -db.pool.max int
+	//     	most open connections (default 10)
+	//   -db.pool.min int
+	//     	fewest open connections
+	// 5s {Min:0 Max:20}
+}
+
+// One Bind takes a whole tree of config structs, as a server keeps them:
+// each section is a struct or a pointer to one, at any depth. Field and
+// Skip point to fields at any depth. A nil section pointer is a struct of
+// zero values. Each Load returns a new tree, which the caller owns.
+func ExampleSet_Bind_nested() {
+	type SteamConfig struct {
+		AppID        int                        `yaml:"app_id" usage:"Steam App ID."`
+		PublisherKey midflight.Redacted[string] `yaml:"publisher_key" usage:"Steam publisher key."`
+	}
+	type AppleConfig struct {
+		BundleID string `yaml:"bundle_id" usage:"Apple Sign In bundle ID."`
+	}
+	type SocialConfig struct {
+		Steam *SteamConfig `yaml:"steam" usage:"Steam settings."`
+		Apple *AppleConfig `yaml:"apple" usage:"Apple settings."`
+	}
+	type SocketConfig struct {
+		Port        int           `yaml:"port" usage:"The port for accepting connections."`
+		IdleTimeout time.Duration `yaml:"idle_timeout" usage:"Idle timeout of connections."`
+	}
+	type Config struct { // in the package that uses it
+		Name   string        `yaml:"name" usage:"Node name."`
+		Socket *SocketConfig `yaml:"socket" usage:"Socket settings."`
+		Social *SocialConfig `yaml:"social" usage:"Social provider integrations."`
+		Limit  int           // set by a command
+	}
+	files := fstest.MapFS{"config.yaml": {Data: []byte("socket:\n  port: 7450\nsocial:\n  steam:\n    app_id: 42\n")}}
+	env := map[string]string{"NAKAMA_SOCIAL_STEAM_PUBLISHER_KEY": "pk-123"}
+	flags := flag.NewFlagSet("nakama", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFS(files), midflight.WithFiles("config.yaml"), midflight.WithFlags(flags),
+		midflight.WithEnvPrefix("NAKAMA"), midflight.WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }),
+		midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := &Config{Name: "nakama", Socket: &SocketConfig{Port: 7350, IdleTimeout: time.Minute}, Social: &SocialConfig{}}
+	server := cfg.Bind("", def,
+		midflight.Field(&def.Socket.Port, "", midflight.Between(1, 65535), midflight.Dynamic()),
+		midflight.Skip(&def.Limit),
+	)
+	if err := flags.Parse([]string{"-social.apple.bundle_id", "com.example.game"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	for info := range cfg.All() {
+		if info.Secret {
+			info.Text = "[secret]"
+		}
+		fmt.Printf("%s = %s (%s)\n", info.Key, info.Text, info.Source)
+	}
+	c := server.Load()
+	c.Socket.Port = 1 // the caller's own copy
+	fmt.Println(c.Social.Steam.AppID, c.Social.Steam.PublisherKey, c.Social.Apple.BundleID, server.Load().Socket.Port)
+	// Output:
+	// name = nakama (default)
+	// social.apple.bundle_id = com.example.game (flag)
+	// social.steam.app_id = 42 (file)
+	// social.steam.publisher_key = [secret] (env)
+	// socket.idle_timeout = 1m0s (default)
+	// socket.port = 7450 (file)
+	// 42 [redacted] com.example.game 7450
+}
+
+// Group.Ref reads one field of a group, at any depth, with its own type,
+// also for a field bound from its usage tag. A check of the Set that
+// compares two fields reads them with In, so that its error names only
+// them, and is not redacted for the secret field of the struct.
+func ExampleGroup_Ref() {
+	type SocketConfig struct {
+		ServerKey    string `yaml:"server_key" usage:"Server key."`
+		PingPeriodMs int    `yaml:"ping_period_ms" usage:"Ping period, in milliseconds."`
+		PongWaitMs   int    `yaml:"pong_wait_ms" usage:"Pong wait, in milliseconds."`
+	}
+	type Config struct {
+		Socket *SocketConfig `yaml:"socket" usage:"Socket settings."`
+	}
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := &Config{Socket: &SocketConfig{ServerKey: "defaultkey", PingPeriodMs: 15000, PongWaitMs: 25000}}
+	server := cfg.Bind("", def,
+		midflight.Field(&def.Socket.ServerKey, "", midflight.Secret(), midflight.Dynamic()),
+		midflight.Field(&def.Socket.PingPeriodMs, "", midflight.Dynamic()),
+	)
+	ping, pong := server.Ref(&def.Socket.PingPeriodMs), server.Ref(&def.Socket.PongWaitMs)
+	cfg.Check(func(s *midflight.Snapshot) error {
+		if p, w := ping.In(s), pong.In(s); p >= w {
+			return fmt.Errorf("%s (%d) must be less than %s (%d)", ping.Key(), p, pong.Key(), w)
+		}
+		return nil
+	})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(pong.Key(), pong.Load(), pong.Info().Source)
+	fmt.Println(server.Var(&def.Socket.PingPeriodMs).Override(context.Background(), 30000, "admin"))
+	// Output:
+	// socket.pong_wait_ms 25000 default
+	// midflight: socket.ping_period_ms (30000) must be less than socket.pong_wait_ms (25000) (read socket.ping_period_ms from override "admin")
 }
 
 // A Redacted field keeps a secret out of all program output, not only the
@@ -1059,16 +1265,17 @@ func ExampleSet_Define_structs() {
 	// {Host:db.internal Port:5433 MaxConns:20} from env
 }
 
-// Lists use the same text in environment variables, flags and Tx.Patch:
-// comma-separated items (IPv6 addresses with a port work), or a YAML list,
-// whose items may contain commas. A list flag may be repeated; each use
-// adds its items.
+// Lists take a YAML list, whose items may contain commas, in environment
+// variables, flags and Tx.Patch. Environment variables and Tx.Patch also
+// take comma-separated items (IPv6 addresses with a port work). A flag
+// takes one item, commas included, unless its text is a YAML list; it may
+// be repeated, each use adding its items.
 func ExampleSet_Define_lists() {
 	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
 	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
 	seeds := cfg.Define("cluster.seeds", []netip.AddrPort(nil), "addresses of the seed nodes")
 	tags := cfg.Define("tags", []string{"default"}, "tags of the node", midflight.Dynamic())
-	args := []string{"-cluster.seeds=[::1]:7970,[::2]:7970", "-cluster.seeds", "10.0.0.3:7970", "-tags", "[a, 'b,c']"}
+	args := []string{"-cluster.seeds=[::1]:7970", "-cluster.seeds", "10.0.0.3:7970", "-tags", "a", "-tags", "b,c", "-tags", "[d, e]"}
 	if err := flags.Parse(args); err != nil {
 		log.Fatal(err)
 	}
@@ -1077,7 +1284,7 @@ func ExampleSet_Define_lists() {
 	}
 	fmt.Println(seeds.Load())
 	fmt.Printf("%q\n", tags.Load())
-	err := cfg.Update("admin", func(tx *midflight.Tx) error {
+	err := cfg.Update(context.Background(), "admin", func(tx *midflight.Tx) error {
 		tx.Patch("tags", "x, y")
 		return nil
 	})
@@ -1086,8 +1293,8 @@ func ExampleSet_Define_lists() {
 	}
 	fmt.Printf("%q as %s\n", tags.Load(), tags.Info().Text)
 	// Output:
-	// [[::1]:7970 [::2]:7970 10.0.0.3:7970]
-	// ["a" "b,c"]
+	// [[::1]:7970 10.0.0.3:7970]
+	// ["a" "b,c" "d" "e"]
 	// ["x" "y"] as [x, y]
 }
 
@@ -1442,7 +1649,7 @@ func ExampleWithEqual() {
 	}
 	upstream.Observe(context.Background(), func(c midflight.Change[[]host]) { fmt.Println("upstream:", c.Value) })
 	for _, hosts := range [][]host{{"DB.example.com"}, {"db2.example.com"}} {
-		if err := upstream.Override(hosts, "admin"); err != nil {
+		if err := upstream.Override(context.Background(), hosts, "admin"); err != nil {
 			log.Fatal(err)
 		}
 	}

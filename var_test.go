@@ -26,15 +26,6 @@ func TestLoadAllocs(t *testing.T) {
 	empty := s.Define("empty", []int{}, "", Dynamic())
 	tags := s.Define("tags", map[string]int{"a": 1}, "", Dynamic())
 	env := s.Define("env", KeyValues{"A": "1", "B": "2"}, "", Dynamic())
-	// After the first read, Load in a Set check is no longer detected (see
-	// Var.loadSlow), so it allocates nothing there either.
-	inCheck := -1.0
-	s.Check(func(snap *Snapshot) error {
-		if port.In(snap) == 1 {
-			inCheck = testing.AllocsPerRun(100, func() { _ = port.Load() })
-		}
-		return nil
-	})
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -71,12 +62,6 @@ func TestLoadAllocs(t *testing.T) {
 	// allocates only the map and its entries.
 	if n := testing.AllocsPerRun(100, func() { _ = env.Load() }); n > 2 {
 		t.Errorf("Load of a KeyValues allocates %v times", n)
-	}
-	if err := port.Override(1, ""); err != nil {
-		t.Fatal(err)
-	}
-	if inCheck != 0 {
-		t.Errorf("Load in a check after the first read allocates %v times", inCheck)
 	}
 }
 
@@ -161,7 +146,7 @@ func BenchmarkOverride(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		if err := a.Override(i%2, "admin"); err != nil {
+		if err := a.Override(b.Context(), i%2, "admin"); err != nil {
 			b.Fatal(err)
 		}
 	}

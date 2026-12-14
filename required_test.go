@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -144,11 +145,12 @@ func TestRequiredWays(t *testing.T) {
 }
 
 // TestRequiredSources checks that each source other than the default sets a
-// Required var: a file (even with an explicit null), an environment
-// variable, the file of EnvFile, a flag, and an override made before Init
-// by Var.Override or Tx.Patch. An empty environment variable and a key
-// without a value do not set it. The checks of the var run on the values of
-// the sources.
+// Required var: a file (even with an empty string), an environment
+// variable (even null, which a string var takes as it is), the file of
+// EnvFile, a flag, and an override made before Init by Var.Override or
+// Tx.Patch. An empty environment variable, a key without a value and a
+// null in a file do not set it (before, a null in a file did). The checks
+// of the var run on the values of the sources.
 func TestRequiredSources(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -162,11 +164,14 @@ func TestRequiredSources(t *testing.T) {
 		errMsg string // the error of Init, if any
 	}{
 		{name: "file", file: "db: {url: pg://file}\n", want: "pg://file", src: SourceFile},
-		{name: "file null", file: "db: {url: null, name: x}\n", want: "", src: SourceFile},
+		{name: "file empty", file: "db: {url: '', name: x}\n", want: "", src: SourceFile},
+		{name: "file null", file: "db: {url: null, name: x}\n",
+			errMsg: "midflight: db.url: required: set $MYAPP_DB_URL, $MYAPP_DB_URL_FILE, -db.url, or db.url in a file"},
+		{name: "env null", env: map[string]string{"MYAPP_DB_URL": "null"}, want: "null", src: SourceEnv},
 		{name: "env", env: map[string]string{"MYAPP_DB_URL": "pg://env"}, want: "pg://env", src: SourceEnv},
 		{name: "env file", env: map[string]string{"MYAPP_DB_URL_FILE": "secrets/url"}, want: "pg://secret", src: SourceEnv},
 		{name: "flag", args: []string{"-db.url=pg://flag"}, want: "pg://flag", src: SourceFlag},
-		{name: "override", set: func(v *Var[string], _ *Set) error { return v.Override("pg://override", "deploy") },
+		{name: "override", set: func(v *Var[string], _ *Set) error { return v.Override(context.Background(), "pg://override", "deploy") },
 			want: "pg://override", src: SourceOverride},
 		{name: "Tx.Patch", set: func(_ *Var[string], s *Set) error { return patch(s, "db.url", "pg://set", "deploy") },
 			want: "pg://set", src: SourceOverride},
@@ -175,10 +180,10 @@ func TestRequiredSources(t *testing.T) {
 		{name: "no value", file: "db:\n  url:\n  name: x\n",
 			errMsg: "midflight: db.url: required: set $MYAPP_DB_URL, $MYAPP_DB_URL_FILE, -db.url, or db.url in a file"},
 		{name: "cleared", set: func(v *Var[string], _ *Set) error {
-			if err := v.Override("pg://override", "deploy"); err != nil {
+			if err := v.Override(context.Background(), "pg://override", "deploy"); err != nil {
 				return err
 			}
-			return v.ClearOverride("deploy") // before Init: removes what Init would apply
+			return v.ClearOverride(context.Background(), "deploy") // before Init: removes what Init would apply
 		}, errMsg: "midflight: db.url: required: set $MYAPP_DB_URL, $MYAPP_DB_URL_FILE, -db.url, or db.url in a file"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,7 +223,7 @@ func TestRequiredChecks(t *testing.T) {
 	s.Define("name", "", "", Required(), NotEmpty(), OneOf("app"))
 	wantError(t, flags.Parse([]string{"-port=0"}), "0 is not between 1 and 65535")
 	parseFlags(t, flags)
-	wantError(t, port.Override(0, "deploy"), "midflight: port: 0 is not between 1 and 65535")
+	wantError(t, port.Override(t.Context(), 0, "deploy"), "midflight: port: 0 is not between 1 and 65535")
 	err := s.Init(t.Context())
 	wantError(t, err, "config.yaml:1:7: port: 0 is not between 1 and 65535", "$MYAPP_NAME: name: ")
 	if errors.Is(err, ErrRequired) {
@@ -233,7 +238,7 @@ func TestRequiredChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantValue(t, port, 8080, SourceFile)
-	wantError(t, port.Override(70000, "admin"), "midflight: port: 70000 is not between 1 and 65535")
+	wantError(t, port.Override(t.Context(), 70000, "admin"), "midflight: port: 70000 is not between 1 and 65535")
 }
 
 // TestRequiredReload checks Reloads of Required vars, restart-only and
@@ -285,14 +290,14 @@ func TestRequiredReload(t *testing.T) {
 
 			// Only an override made after Init sets it, so a restart would
 			// fail.
-			if err := url.Override("pg://admin", "admin"); err != nil {
+			if err := url.Override(t.Context(), "pg://admin", "admin"); err != nil {
 				t.Fatal(err)
 			}
 			fsys["config.yaml"] = &fstest.MapFile{Data: []byte("port: 4\n")}
 			wantRequired(t, s.Reload(t.Context()), "midflight: after a restart: db.url: required: set $MYAPP_DB_URL, -db.url, or db.url in a file")
 			wantValue(t, url, "pg://admin", SourceOverride)
 			wantValue(t, port, 3, SourceFile)
-			if err := url.ClearOverride("admin"); err != nil { // reveals the file value, which the failed Reload kept
+			if err := url.ClearOverride(t.Context(), "admin"); err != nil { // reveals the file value, which the failed Reload kept
 				t.Fatal(err)
 			}
 			wantValue(t, url, "pg://b", SourceFile)
@@ -313,7 +318,7 @@ func TestRequiredClearOverride(t *testing.T) {
 	other := s.Define("other", "", "", Required(), Dynamic())
 	fixed := s.Define("fixed", "", "", Required())
 	for _, v := range []*Var[string]{url, other, fixed} {
-		if err := v.Override("pg://deploy", "deploy"); err != nil {
+		if err := v.Override(t.Context(), "pg://deploy", "deploy"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -322,24 +327,24 @@ func TestRequiredClearOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	const msg = "midflight: db.url: required: set $MYAPP_DB_URL, -db.url, or db.url in a file"
-	wantRequired(t, url.ClearOverride("admin"), msg)
+	wantRequired(t, url.ClearOverride(t.Context(), "admin"), msg)
 	wantRequired(t, clearKey(s, "db.url", "admin"), msg)
 	wantValue(t, url, "pg://deploy", SourceOverride)
-	if err := url.Override("pg://admin", "admin"); err != nil { // replacing it is fine
+	if err := url.Override(t.Context(), "pg://admin", "admin"); err != nil { // replacing it is fine
 		t.Fatal(err)
 	}
-	wantRequired(t, url.ClearOverride("admin"), msg)
+	wantRequired(t, url.ClearOverride(t.Context(), "admin"), msg)
 	wantValue(t, url, "pg://admin", SourceOverride)
 
-	if err := other.ClearOverride("admin"); err != nil {
+	if err := other.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, other, "pg://file", SourceFile)
-	if err := other.ClearOverride("admin"); err != nil { // no override: changes nothing
+	if err := other.ClearOverride(t.Context(), "admin"); err != nil { // no override: changes nothing
 		t.Fatal(err)
 	}
 
-	err := fixed.ClearOverride("admin")
+	err := fixed.ClearOverride(t.Context(), "admin")
 	if !errors.Is(err, ErrRestartOnly) || errors.Is(err, ErrRequired) {
 		t.Errorf("ClearOverride of a restart-only var: %v, want ErrRestartOnly", err)
 	}
@@ -424,4 +429,54 @@ func TestRequiredHelp(t *testing.T) {
 	if b.String() != want {
 		t.Errorf("PrintDefaults:\n%s\nwant:\n%s", b.String(), want)
 	}
+}
+
+// TestRequiredNull checks that a null sets no Required var that is not read
+// from text as it is, through every source: a file, an environment
+// variable, a flag (also after an occurrence with a value) and Tx.Patch
+// before Init. After Init, the patch clears the override, as
+// ClearOverride does. Before, a null gave the zero value, which set the
+// var.
+func TestRequiredNull(t *testing.T) {
+	t.Parallel()
+	const msg = "midflight: port: required: set $MYAPP_PORT, -port, or port in a file"
+	for _, tt := range []struct {
+		name string
+		file string
+		env  map[string]string
+		args []string
+		text string // given to Tx.Patch before Init, if not empty
+	}{
+		{name: "file", file: "port: null\n"},
+		{name: "env", env: map[string]string{"MYAPP_PORT": " ~ "}},
+		{name: "flag", args: []string{"-port", "8080", "-port", "null"}},
+		{name: "patch", text: "!!null"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, flags := newRequiredSet(fstest.MapFS{"config.yaml": {Data: []byte(tt.file)}}, tt.env)
+			port := s.Define("port", 0, "", Required(), Dynamic())
+			parseFlags(t, flags, tt.args...)
+			if tt.text != "" {
+				if err := patch(s, "port", tt.text, "deploy"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantRequired(t, s.Init(t.Context()), msg)
+			wantValue(t, port, 0, SourceDefault)
+		})
+	}
+	s, flags := newRequiredSet(fstest.MapFS{"config.yaml": {Data: []byte("port: 1\n")}}, nil)
+	port := s.Define("port", 0, "", Required(), Dynamic())
+	parseFlags(t, flags)
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(s, "port", "2", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(s, "port", "null", "admin"); err != nil { // clears the override
+		t.Fatal(err)
+	}
+	wantValue(t, port, 1, SourceFile)
 }

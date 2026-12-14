@@ -4,6 +4,7 @@
 package yaml
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"testing"
@@ -182,4 +183,136 @@ func TestDeleteNullMapEntriesDuplicates(t *testing.T) {
 	if v, ok := GetOption(DefaultOptions(), DeleteNullMapEntries); v || !ok {
 		t.Errorf("default DeleteNullMapEntries = %v, %v; want false, true", v, ok)
 	}
+}
+
+// TestSkipNullFields checks that with SkipNullFields an explicit null or
+// an empty node leaves a struct field as it is, at any depth and for any
+// field type, without calling the unmarshaler of the field's type or
+// allocating an embedded struct, while a null for a whole value, a map
+// entry or a sequence element is unchanged. Without the option, an
+// explicit null stores the zero value.
+func TestSkipNullFields(t *testing.T) {
+	t.Parallel()
+	type Embedded struct{ E int }
+	type inner struct{ A, B int }
+	type outer struct {
+		*Embedded
+		Name   string
+		Port   *int
+		Inner  inner
+		Ptr    *inner
+		Any    any
+		Labels map[string]string
+		List   []inner
+		Method nullMethod
+	}
+	one, two := 1, 2
+	full := func() *outer {
+		return &outer{Name: "n", Port: &one, Inner: inner{1, 2}, Ptr: &inner{3, 4}, Any: "x",
+			Labels: map[string]string{"a": "1", "b": "2"}, List: []inner{{5, 6}}, Method: nullMethod{"kept"}}
+	}
+	tests := []struct {
+		name      string
+		in        string
+		into      func() any
+		want      any // with SkipNullFields
+		wantPlain any // without it
+	}{{
+		name:      "Fields",
+		in:        "{Name: null, Port: ~, Inner: !!null, Ptr: null, Any: null, Labels: null, List: null, Method: null}",
+		into:      func() any { return full() },
+		want:      *full(),
+		wantPlain: outer{Method: nullMethod{"null"}},
+	}, {
+		name: "Nested",
+		in:   "{Inner: {A: null, B: 7}, Ptr: {A: ~}, Labels: {a: null, c: '3'}, Port: 2}",
+		into: func() any { return full() },
+		want: func() outer {
+			o := *full()
+			o.Inner.B, o.Port = 7, &two
+			o.Labels = map[string]string{"a": "", "b": "2", "c": "3"}
+			return o
+		}(),
+		wantPlain: func() outer {
+			o := *full()
+			o.Inner, o.Ptr, o.Port = inner{0, 7}, &inner{0, 4}, &two
+			o.Labels = map[string]string{"a": "", "b": "2", "c": "3"}
+			return o
+		}(),
+	}, {
+		name:      "Empty",
+		in:        "{Name:, Method:}",
+		into:      func() any { return full() },
+		want:      *full(),
+		wantPlain: func() outer { o := *full(); o.Method = nullMethod{"null"}; return o }(),
+	}, {
+		name:      "Embedded",
+		in:        "{E: null}",
+		into:      func() any { return new(outer) },
+		want:      outer{},
+		wantPlain: outer{Embedded: &Embedded{}},
+	}, {
+		name:      "Whole",
+		in:        "null",
+		into:      func() any { return full() },
+		want:      outer{},
+		wantPlain: outer{},
+	}, {
+		name:      "Sequence",
+		in:        "[{A: null, B: 1}, null]",
+		into:      func() any { return &[]inner{{8, 9}, {8, 9}} },
+		want:      []inner{{0, 1}, {}},
+		wantPlain: []inner{{0, 1}, {}},
+	}, {
+		name:      "MapEntry",
+		in:        "{x: {A: null}, y: null}",
+		into:      func() any { return &map[string]inner{"x": {1, 2}, "y": {3, 4}} },
+		want:      map[string]inner{"x": {1, 2}, "y": {}},
+		wantPlain: map[string]inner{"x": {0, 2}, "y": {}},
+	}, {
+		name:      "UnknownField",
+		in:        "{Name: x, z: null}",
+		into:      func() any { return new(emptyInlined) },
+		want:      emptyInlined{Name: "x", Extra: map[string]int{"z": 0}},
+		wantPlain: emptyInlined{Name: "x", Extra: map[string]int{"z": 0}},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			for _, skip := range []bool{true, false} {
+				ptr := tt.into()
+				want := tt.want
+				var opts []Options
+				if skip {
+					opts = append(opts, SkipNullFields(true))
+				} else {
+					want = tt.wantPlain
+				}
+				if err := Unmarshal([]byte(tt.in), ptr, opts...); err != nil {
+					t.Fatalf("SkipNullFields(%v): Unmarshal(%q): %v", skip, tt.in, err)
+				}
+				if got := reflect.ValueOf(ptr).Elem().Interface(); !reflect.DeepEqual(got, want) {
+					t.Errorf("SkipNullFields(%v): Unmarshal(%q) = %#v, want %#v", skip, tt.in, got, want)
+				}
+			}
+		})
+	}
+	if err := Unmarshal([]byte("{Name: null, Name: x}"), new(outer), SkipNullFields(true)); !errors.Is(err, yamltext.ErrDuplicateKey) {
+		t.Errorf("a null field given twice: %v, want a duplicate key", err)
+	}
+	if v, ok := GetOption(DefaultOptions(), SkipNullFields); v || !ok {
+		t.Errorf("default SkipNullFields = %v, %v; want false, true", v, ok)
+	}
+}
+
+// nullMethod records the YAML its unmarshaler receives, "null" for a null
+// node.
+type nullMethod struct{ got string }
+
+func (m *nullMethod) UnmarshalYAML(b []byte) error {
+	m.got = string(bytes.TrimSpace(b))
+	if m.got == "" {
+		m.got = "null"
+	}
+	return nil
 }

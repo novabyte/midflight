@@ -271,7 +271,8 @@ func ReportUnknownKeys(fn func(error)) Options {
 // methods of pointer, interface and other value types do not receive the
 // null. It does not apply to:
 //   - a null that is the whole value of a map or of a struct field, which
-//     still sets it to its zero value;
+//     still sets it to its zero value (see [SkipNullFields] for the
+//     field);
 //   - the unknown field of a struct (see the unknown tag option), which
 //     keeps its null entries.
 //
@@ -281,6 +282,33 @@ func DeleteNullMapEntries(v bool) Options {
 		return yamlflags.DeleteNullMapEntries | 1
 	}
 	return yamlflags.DeleteNullMapEntries
+}
+
+// SkipNullFields specifies that an explicit YAML null ("null", "~" or a
+// node tagged !!null) as the value of a mapping entry unmarshaled into a
+// field of a Go struct leaves the field as it is, as an empty node does,
+// instead of storing its zero value. A mapping unmarshaled onto a struct
+// then changes only the fields it gives a value, so that a null in a
+// layer of configuration keeps the value of the layer below.
+//
+// It applies to the fields of every struct at any depth, embedded fields
+// included, whatever their type: functions and methods of the field's
+// type receive neither the null nor an empty node, and no pointer to an
+// embedded struct is allocated for them. A struct that starts from its
+// zero value, such as the element of a sequence, keeps the zero value of
+// the field. It does not apply to:
+//   - a null that is the whole value unmarshaled, a map entry (see
+//     [DeleteNullMapEntries]) or a sequence element, which still sets its
+//     zero value;
+//   - the unknown field of a struct (see the unknown tag option), which
+//     keeps its null entries.
+//
+// This only affects unmarshaling and is ignored when marshaling.
+func SkipNullFields(v bool) Options {
+	if v {
+		return yamlflags.SkipNullFields | 1
+	}
+	return yamlflags.SkipNullFields
 }
 
 // WithMarshalers specifies a list of type-specific marshalers to use, which

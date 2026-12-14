@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"slices"
@@ -16,7 +17,10 @@ import (
 // flagValue is the [flag.Value] of a var (see WithFlags). Setting it sets
 // the SourceFlag layer of the var, which Init applies. Once the sources
 // have been read, setting it is an error. The flag of a list may be
-// repeated (see repeats): each occurrence adds its items to those before.
+// repeated (see repeats): each occurrence adds its items to those before,
+// one item unless it is a YAML list (see Var.parseList). An occurrence
+// whose text is null (see base.nullText) sets nothing: it adds no item,
+// and for another var it removes the value of the occurrences before.
 // The flag of an old key of the var (see Alias) sets the same layer and
 // records its use for Status.DeprecatedKeys.
 type flagValue[T any] struct {
@@ -63,7 +67,8 @@ func (v *flagValue[T]) shown() T {
 }
 
 // Set implements flag.Value: it reads text (see parseGiven) and stages
-// it in the flag layer for Init. Once the sources have been read, it
+// it in the flag layer for Init, or a flag layer with no value if text is
+// null and the var is not a list. Once the sources have been read, it
 // returns an error. Set.mu must not be held.
 func (v *flagValue[T]) Set(text string) error {
 	origin := "-" + v.f.key
@@ -75,47 +80,65 @@ func (v *flagValue[T]) Set(text string) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	null := v.f.nullText(text)
 	texts := []string{text}
 	if v.f.repeat {
 		v.f.set.mu.Lock()
-		if l := v.f.textLayer(SourceFlag); l.ok {
+		l := v.f.textLayer(SourceFlag)
+		v.f.set.mu.Unlock()
+		switch {
+		case null: // adds no item, and keeps those before
+			v.recordAlias()
+			return nil
+		case l.ok:
 			texts = append(slices.Clip(l.texts), text)
 		}
-		v.f.set.mu.Unlock()
 	}
-	x, err := v.f.parseGiven(texts)
-	if err != nil {
-		if p, ok := err.(*PanicError); ok {
-			err = newErrorMsg(v.f.key, SourceFlag, origin, p, p.Error())
+	st := staged{origin: origin} // no value, if null
+	if !null {
+		x, err := v.f.parseGiven(texts, true)
+		if err != nil {
+			if p, ok := err.(*PanicError); ok {
+				err = newErrorMsg(v.f.key, SourceFlag, origin, p, p.Error())
+			}
+			v.f.set.metricRejected(v.f.key, SourceFlag, rejectReason(err), err)
+			return err
 		}
-		v.f.set.metricRejected(v.f.key, SourceFlag, rejectReason(err), err)
-		return err
+		st = staged{ok: true, value: x, origin: origin, texts: texts}
 	}
-	if err := v.f.set.set(v.f, SourceFlag, staged{ok: true, value: x, origin: origin, texts: texts}); err != nil {
+	if err := v.f.set.set(context.Background(), v.f, SourceFlag, st); err != nil { // flag.Value.Set takes no context
 		return err
 	}
 	v.given.Store(true)
+	v.recordAlias()
+	return nil
+}
+
+// recordAlias records the use of the old key of v, if its flag is that of
+// an old key (see Alias). Set.mu must not be held.
+func (v *flagValue[T]) recordAlias() {
 	if v.alias != "" {
 		s := v.f.set
 		s.mu.Lock()
 		s.aliasFlags = append(s.aliasFlags, flagAliasUse(v.alias, v.f.key))
 		s.mu.Unlock()
 	}
-	return nil
 }
 
 // parseGiven reads a value of v from texts: the occurrences of its flag,
-// or the text given to Tx.Patch. Unless v merges, it checks the value.
-// The value of a var that merges builds on the sources below it, which
-// are not read yet, so Init reads it again onto them and checks it (see
-// Set.derive).
-func (v *Var[T]) parseGiven(texts []string) (any, error) {
-	if !v.merge {
-		return v.parseOnto(texts, staged{})
-	}
-	value, err := v.unmarshal(texts, staged{})
+// if flag, or the text given to Tx.Patch. Unless v merges, it checks the
+// value. The value of a var that merges builds on the sources below it,
+// which are not read yet, so Init reads it again onto them and checks it
+// (see Set.derive).
+func (v *Var[T]) parseGiven(texts []string, flag bool) (any, error) {
+	value, err := v.unmarshal(texts, staged{}, flag)
 	if err != nil {
 		return nil, err
+	}
+	if !v.merge {
+		if err := v.check(value); err != nil {
+			return nil, err
+		}
 	}
 	return value, nil
 }

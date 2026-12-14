@@ -74,7 +74,7 @@ func newFoldSet(t *testing.T, limit int) *foldSet {
 func (fx *foldSet) block(t *testing.T, v int) {
 	t.Helper()
 	fx.wait = v
-	if err := fx.a.Override(v, "admin"); err != nil {
+	if err := fx.a.Override(t.Context(), v, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	<-fx.entered
@@ -132,7 +132,7 @@ func TestFold(t *testing.T) {
 		fx.block(t, 1) // update 1, delivered first
 		update := func(origin string, fn func(*Tx)) {
 			t.Helper()
-			if err := s.Update(origin, func(tx *Tx) error { fn(tx); return nil }); err != nil {
+			if err := s.Update(context.Background(), origin, func(tx *Tx) error { fn(tx); return nil }); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -211,7 +211,7 @@ func TestFold(t *testing.T) {
 		// Once delivery has caught up, a new episode warns again.
 		fx.block(t, 100)
 		for i := range limit + 1 {
-			if err := fx.c.Override(200+i, "admin"); err != nil {
+			if err := fx.c.Override(t.Context(), 200+i, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -237,7 +237,7 @@ func TestFoldBelowLimit(t *testing.T) {
 		fx.block(t, 1)
 		for i := range limit {
 			v := []*Var[int]{fx.b, fx.c}[i%2]
-			if err := v.Override(10+i, []string{"admin", "ops"}[i/2]); err != nil {
+			if err := v.Override(t.Context(), 10+i, []string{"admin", "ops"}[i/2]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -289,10 +289,10 @@ func TestFoldInitAlone(t *testing.T) {
 		go func() { done <- s.Init(t.Context()) }()
 		<-entered
 		for v := 2; v <= 4; v++ {
-			if err := a.Override(v, "admin"); err != nil {
+			if err := a.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
-			if err := b.Override(v, "admin"); err != nil {
+			if err := b.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
 		}

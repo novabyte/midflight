@@ -142,17 +142,17 @@ func TestMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.Override(11, "admin")   // fails Between
-	a.Override(6, "admin")    // fails the check of the Set
-	patch(s, "a", "x", "")    // does not parse
-	patch(s, "nope", "1", "") // unknown key: not reported
-	if err := b.Override(8, ""); err != nil {
+	a.Override(t.Context(), 11, "admin") // fails Between
+	a.Override(t.Context(), 6, "admin")  // fails the check of the Set
+	patch(s, "a", "x", "")               // does not parse
+	patch(s, "nope", "1", "")            // unknown key: not reported
+	if err := b.Override(t.Context(), 8, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override(6, "admin"); err != nil {
+	if err := a.Override(t.Context(), 6, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	b.ClearOverride("admin")                                 // would reveal 5, below a
+	b.ClearOverride(t.Context(), "admin")                    // would reveal 5, below a
 	wantError(t, flags.Set("a", "2"), "flags are read once") // not a rejected value: not reported
 	replaceFile(t, path, "a: 1\nb: x\n")
 	s.Reload(t.Context())
@@ -259,12 +259,12 @@ func TestMetricsPanics(t *testing.T) {
 	wantValue(t, a, 1, SourceFile)
 
 	armed.Store(true)
-	if err := a.Override(2, "admin"); err != nil {
+	if err := a.Override(t.Context(), 2, "admin"); err != nil {
 		t.Fatalf("Override: %v", err)
 	}
 	syncSet(t, s)
 	wantValue(t, a, 2, SourceOverride)
-	wantPanic(t, a.Override(13, "admin"), "check bug", "a", "admin") // and the Rejected hook panics
+	wantPanic(t, a.Override(t.Context(), 13, "admin"), "check bug", "a", "admin") // and the Rejected hook panics
 	r.wantPanics(t, "/metrics", "/metrics", "a/check", "/metrics")
 	if panicked != 4 {
 		t.Errorf("Panicked called %d times, want 4", panicked)
@@ -361,7 +361,7 @@ func TestMetricsQueueDepth(t *testing.T) {
 				record(n)
 				if n == 3 && !updated { // while the observer holds the goroutine of the Set
 					updated = true
-					if err := b.Override(7, "hook"); err != nil {
+					if err := b.Override(context.Background(), 7, "hook"); err != nil {
 						t.Error(err)
 					}
 				}
@@ -382,7 +382,7 @@ func TestMetricsQueueDepth(t *testing.T) {
 				}
 			})
 			for v := 1; v <= 5; v++ {
-				if err := a.Override(v, "admin"); err != nil {
+				if err := a.Override(t.Context(), v, "admin"); err != nil {
 					t.Fatal(err)
 				}
 				if v == 1 {

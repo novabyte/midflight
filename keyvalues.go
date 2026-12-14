@@ -35,15 +35,15 @@ import (
 //
 // Values may hold commas, so the text of an environment variable, a flag
 // or [Tx.Patch] is one pair taken as it is, unless it starts with "[" (a
-// YAML list of pairs) or is null or ~ (nil):
+// YAML list of pairs) or is null or ~, which sets nothing:
 //
 //	myapp -runtime.env API_URL=https://example.com -runtime.env FEATURE_FLAGS=store,events
 //	MYAPP_RUNTIME_ENV='[A=1, B=2]' myapp
 //
-// An explicit null gives nil, which the sources above build on. In a
-// field of a struct var, a key with nothing after it gives nil too. The
-// text of a KeyValues is a flow list of its pairs sorted by key, such as
-// [A=9, B=3, C=x=y], or null for nil.
+// A null for the whole var, or for a field of a struct var, keeps the
+// pairs below, as for any var (see "Sources and precedence" in the
+// package docs). The text of a KeyValues is a flow list of its pairs
+// sorted by key, such as [A=9, B=3, C=x=y], or null for nil.
 type KeyValues map[string]string
 
 var keyValuesType = reflect.TypeFor[KeyValues]()
@@ -69,7 +69,8 @@ func (kv KeyValues) MarshalYAML() ([]byte, error) {
 // UnmarshalYAML adds the pairs of data to kv, so that a value read onto
 // the value of the sources below merges with it by key. data is a YAML
 // list of KEY=VALUE strings or a mapping of strings, or null, which sets
-// kv to nil. UnmarshalYAML changes nothing if data is invalid.
+// kv to nil (a Set gives it no null: see "Sources and precedence" in the
+// package docs). UnmarshalYAML changes nothing if data is invalid.
 func (kv *KeyValues) UnmarshalYAML(data []byte) error {
 	dec := yamltext.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.ReadToken()
@@ -218,7 +219,8 @@ func isListText(text string) bool { return strings.HasPrefix(strings.TrimLeft(te
 
 // addPair returns kv with the pair of text, one KEY=VALUE pair taken as
 // it is, for the text of a var of type KeyValues (see Var.readPairs). It
-// writes kv in place, unless kv is nil. The YAML null gives nil.
+// writes kv in place, unless kv is nil. The YAML null, which only the
+// replace of Tx.Apply gives (see base.nullText), gives nil.
 func addPair(kv KeyValues, text string) (KeyValues, error) {
 	if isNull(text) {
 		return nil, nil

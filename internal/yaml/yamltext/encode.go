@@ -56,7 +56,8 @@ import (
 // A scalar is written in the style of [Token.Style] if that style can
 // represent the content where it goes without changing the resolved kind.
 // Otherwise the Encoder writes, in order of preference:
-//   - a plain scalar, if possible;
+//   - a plain scalar, if possible, except for an untagged string key <<,
+//     which a YAML 1.1 reader would take for a merge key;
 //   - a literal block scalar for multi-line text in block context, unless
 //     a line ends with white space;
 //   - a single-quoted scalar for single-line text that contains a

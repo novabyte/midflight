@@ -59,7 +59,7 @@ func TestBind(t *testing.T) {
 	if g.In(s.Snapshot()).Hosts[0] != "a" {
 		t.Error("the value is shared")
 	}
-	if err := other.Override(1, ""); err != nil {
+	if err := other.Override(t.Context(), 1, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := patch(s, "db.timeout", "2s", "admin"); err != nil {
@@ -150,7 +150,7 @@ func TestBindFields(t *testing.T) {
 	if got := g.Load(); got.Note != "kept" || got.MaxConns != 5 {
 		t.Errorf("Load() = %+v", got)
 	}
-	if err := maxConns.Override(7, "admin"); err != nil {
+	if err := maxConns.Override(t.Context(), 7, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if g.Load().MaxConns != 7 {
@@ -158,7 +158,7 @@ func TestBindFields(t *testing.T) {
 	}
 	// The check read only the vars given by Var, so its error names only
 	// them and is not redacted for the secret of the group.
-	err := timeout.Override(time.Hour, "admin")
+	err := timeout.Override(t.Context(), time.Hour, "admin")
 	wantError(t, err, "auth.timeout 1h0m0s too big", `(read db.max_conns from override "admin", auth.timeout from override "admin")`)
 	if strings.Contains(err.Error(), "redacted") || strings.Contains(err.Error(), "auth.user") {
 		t.Errorf("error %q", err)
@@ -197,10 +197,12 @@ type Embedded struct{ N int }
 // embedded is an unexported struct type embedded in TestBindAllFields.
 type embedded struct{ M int }
 
-// TestBindAllFields checks that Bind panics, naming the missing fields and
-// before it defines any var, unless every exported field has Field or
-// Skip. An embedded struct of an exported type counts as such a field.
-// Unexported fields do not.
+// TestBindAllFields checks that Bind panics, naming the missing fields by
+// their Go path and before it defines any var, unless every exported
+// field has Field or Skip. The fields of an embedded struct are inlined,
+// those of an unexported type too, as package yaml reads them; an
+// embedded struct given with Field is one var. Unexported fields are
+// never vars.
 func TestBindAllFields(t *testing.T) {
 	t.Parallel()
 	type more struct {
@@ -211,21 +213,21 @@ func TestBindAllFields(t *testing.T) {
 	}
 	s := New(WithLogger(discard))
 	d := more{d: 7}
-	wantPanicMsg(t, `midflight: Bind("x"): the fields B, C, Embedded have no usage tag: give them with Field, or with Skip if they are not settings`, func() {
+	wantPanicMsg(t, `midflight: Bind("x"): the fields B, C, Embedded.N, embedded.M have no usage tag: give them with Field, or with Skip if they are not settings`, func() {
 		s.Bind("x", &d, Field(&d.A, ""))
 	})
-	wantPanicMsg(t, `midflight: Bind("x"): the field Embedded has no usage tag: give it with Field, or with Skip if it is not a setting`, func() {
-		s.Bind("x", &d, Field(&d.A, ""), Skip(&d.B), Skip(&d.C))
+	wantPanicMsg(t, `midflight: Bind("x"): the field embedded.M has no usage tag: give it with Field, or with Skip if it is not a setting`, func() {
+		s.Bind("x", &d, Field(&d.A, ""), Skip(&d.B), Skip(&d.C), Skip(&d.Embedded))
 	})
-	wantPanicMsg(t, `midflight: Bind(""): the fields A, B, C, Embedded have no usage tag: give them with Field, or with Skip if they are not settings`, func() {
+	wantPanicMsg(t, `midflight: Bind(""): the fields A, B, C, Embedded.N, embedded.M have no usage tag: give them with Field, or with Skip if they are not settings`, func() {
 		s.Bind("", &d)
 	})
 	if n := len(slices.Collect(s.All())); n != 0 {
 		t.Errorf("%d vars defined by the Binds that panicked", n)
 	}
-	g := s.Bind("x", &d, Field(&d.A, ""), Skip(&d.B), Skip(&d.C), Field(&d.Embedded, ""))
-	if g.Var(&d.Embedded).Key() != "x.embedded" || g.In(s.Snapshot()).d != 7 {
-		t.Errorf("key %q, value %+v", g.Var(&d.Embedded).Key(), g.In(s.Snapshot()))
+	g := s.Bind("x", &d, Field(&d.A, ""), Skip(&d.B), Skip(&d.C), Field(&d.Embedded, ""), Field(&d.M, ""))
+	if g.Var(&d.Embedded).Key() != "x.embedded" || g.Var(&d.M).Key() != "x.m" || g.In(s.Snapshot()).d != 7 {
+		t.Errorf("keys %q %q, value %+v", g.Var(&d.Embedded).Key(), g.Var(&d.M).Key(), g.In(s.Snapshot()))
 	}
 	// A struct with no exported field needs no GroupField.
 	type none struct{ a int }
@@ -277,17 +279,18 @@ func TestBindMatchesDefine(t *testing.T) {
 	}
 	tagged := taggedMerge(def)
 	s = New(WithFiles(paths...), WithLogger(discard))
-	tg := s.Bind("db", &tagged)
+	tg := s.Bind("db", &tagged, Field(&tagged.TLS, ""), Field(&tagged.Inner, "")) // sections, but one var each
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := mergeCfg(tg.Load()); !reflect.DeepEqual(got, want) {
 		t.Errorf("Bind from tags: %+v, want %+v", got, want)
 	}
-	for key, want := range map[string]any{"db.tags": map[string]int{"d": 0}, "db.tls": (*mergeTLS)(nil), "db.inner": mergePool{}} {
-		if got := s.keys[key].(*Var[any]).def; !reflect.DeepEqual(got, want) {
-			t.Errorf("default of %s = %#v, want %#v", key, got, want)
-		}
+	if got := s.keys["db.tags"].(*Var[any]).def; !reflect.DeepEqual(got, map[string]int{"d": 0}) {
+		t.Errorf("default of db.tags = %#v", got)
+	}
+	if tls, inner := s.keys["db.tls"].(*Var[*mergeTLS]).def, s.keys["db.inner"].(*Var[mergePool]).def; tls != nil || inner != (mergePool{}) {
+		t.Errorf("defaults of db.tls and db.inner = %#v, %#v", tls, inner)
 	}
 	info := infoOf(s, "db.hosts")
 	info.Value.([]string)[0] = "changed"
@@ -322,7 +325,7 @@ func TestGroupCheck(t *testing.T) {
 	t.Run("update", func(t *testing.T) {
 		t.Parallel()
 		_, g, lo, path := newGroup(t, false)
-		err := lo.Override(11, "admin")
+		err := lo.Override(t.Context(), 11, "admin")
 		if err == nil || err.Error() != `midflight: pool: min 11 exceeds max 10 (read pool.min from override "admin", pool.max from file `+strconv.Quote(path+":1:21")+`)` {
 			t.Errorf("Override: %v", err)
 		}
@@ -330,7 +333,7 @@ func TestGroupCheck(t *testing.T) {
 			t.Errorf("error %#v", e)
 		}
 		wantValue(t, lo, 1, SourceFile)
-		if err := lo.Override(5, "admin"); err != nil {
+		if err := lo.Override(t.Context(), 5, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		if got := g.Load(); got.Min != 5 || got.Max != 10 {
@@ -363,7 +366,7 @@ func TestGroupCheck(t *testing.T) {
 			t.Errorf("Override: %v", err)
 		}
 		// The struct holds the secret, so any error of the check is redacted.
-		wantError(t, lo.Override(11, "admin"), "midflight: pool: check failed (redacted, as it read the secret pool.password)")
+		wantError(t, lo.Override(t.Context(), 11, "admin"), "midflight: pool: check failed (redacted, as it read the secret pool.password)")
 	})
 
 	t.Run("no prefix", func(t *testing.T) {
@@ -505,7 +508,7 @@ func TestGroupConsistent(t *testing.T) {
 	writers.Go(func() {
 		for i := range 200 {
 			want := []string{strconv.Itoa(i)}
-			if err := d.Override(want, "admin"); err != nil {
+			if err := d.Override(context.Background(), want, "admin"); err != nil {
 				t.Error(err)
 				return
 			}
@@ -513,7 +516,7 @@ func TestGroupConsistent(t *testing.T) {
 				t.Errorf("Load after Override = %q, want %q", got, want)
 				return
 			}
-			if err := other.Override(i, "admin"); err != nil {
+			if err := other.Override(context.Background(), i, "admin"); err != nil {
 				t.Error(err)
 				return
 			}
@@ -559,8 +562,9 @@ func BenchmarkGroupLoad(b *testing.B) {
 
 // tagCfg is a config struct whose fields declare their usage in tags. It
 // has fields of every kind: scalars, a text type, a type with an Equal
-// method, lists, a map, pointers, a nested struct (one var, whatever the
-// tags of its fields) and fields that are not settings.
+// method, lists, a map, pointers, two sections given with Field (one var
+// each, whatever the tags of their fields) and fields that are not
+// settings.
 type tagCfg struct {
 	URL      string            `yaml:"url" usage:"database URL"`
 	MaxConns int               `usage:"most connections"`
@@ -595,8 +599,9 @@ func tagDefaults() tagCfg {
 // bindTagCfg binds a tagCfg under the prefix db and initializes the Set
 // from the files at paths, the environment env (through WithLookupEnv)
 // and the command line args. If tags, the fields are bound from their
-// usage tags; otherwise each setting is given with Field and an empty
-// usage. It returns the error of the flags or of Init.
+// usage tags, but for the sections TLS and Inner, which are given with
+// Field to be one var each; otherwise each setting is given with Field
+// and an empty usage. It returns the error of the flags or of Init.
 func bindTagCfg(t *testing.T, tags bool, paths []string, env map[string]string, args ...string) (*Set, *Group[tagCfg], *strings.Builder, error) {
 	t.Helper()
 	flags := newFlags()
@@ -605,7 +610,7 @@ func bindTagCfg(t *testing.T, tags bool, paths []string, env map[string]string, 
 	def := tagDefaults()
 	var g *Group[tagCfg]
 	if tags {
-		g = s.Bind("db", &def)
+		g = s.Bind("db", &def, Field(&def.TLS, ""), Field(&def.Inner, ""))
 	} else {
 		g = s.Bind("db", &def, Field(&def.URL, ""), Field(&def.MaxConns, ""), Field(&def.Timeout, ""),
 			Field(&def.Ratio, ""), Field(&def.Debug, ""), Field(&def.Hosts, ""), Field(&def.Ports, ""),
@@ -622,13 +627,14 @@ func bindTagCfg(t *testing.T, tags bool, paths []string, env map[string]string, 
 
 // TestBindTags checks that Bind binds a field with a usage tag and no
 // Field or Skip, with the tag as usage and no options. It skips fields
-// tagged yaml:"-", and a struct field is one var whatever its fields' tags.
+// tagged yaml:"-", and a section given with Field is one var whatever its
+// fields' tags.
 func TestBindTags(t *testing.T) {
 	t.Parallel()
 	path := writeFile(t, "db:\n  url: postgres://x\n  ratio: 0.5\n  labels: {a: x}\n  tls: {cert: c}\n  inner: {min: 1}\n"+
 		"  started: 2026-01-02T03:04:05Z\n  ports: [1, 2]\n  any: {k: v}\n")
 	env := map[string]string{"APP_DB_MAX_CONNS": "7", "APP_DB_HOSTS": "a,b", "APP_DB_INNER": "{max: 9}", "APP_DB_LEVEL": "WARN"}
-	s, g, _, err := bindTagCfg(t, true, []string{path}, env, "-db.debug", "-db.hosts", "c", "-db.hosts", "d,e", "-db.timeout", "3s", "-db.name", "n")
+	s, g, _, err := bindTagCfg(t, true, []string{path}, env, "-db.debug", "-db.hosts", "c", "-db.hosts", "[d, e]", "-db.timeout", "3s", "-db.name", "n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,8 +671,8 @@ func TestBindTags(t *testing.T) {
 		t.Errorf("Override = %v, want ErrRestartOnly", err)
 	}
 	def := tagDefaults()
-	g2 := New(WithLogger(discard)).Bind("db", &def)
-	wantPanicMsg(t, `midflight: Group.Var: the field MaxConns was bound from its usage tag; give it with Field(&def.MaxConns, "") to get its var`, func() {
+	g2 := New(WithLogger(discard)).Bind("db", &def, Field(&def.TLS, ""), Field(&def.Inner, ""))
+	wantPanicMsg(t, `midflight: Group.Var: the field MaxConns was bound from its usage tag: read it with Group.Ref(&def.MaxConns), or give it with Field(&def.MaxConns, "") to get its var`, func() {
 		g2.Var(&def.MaxConns)
 	})
 	if v := g2.Var(&def.Any); v.Key() != "db.any" { // a field of type any is a Var[any] anyway
@@ -683,7 +689,7 @@ func TestBindTagsMatchField(t *testing.T) {
 	files := []string{"db:\n  url: postgres://x\n  ratio: .nan\n  labels: {a: x}\n  tls: {cert: c}\n  inner: {min: 1}\n" +
 		"  started: 2026-01-02T03:04:05Z\n  ports: [1, 2]\n  any: [1, x]\n"}
 	env := map[string]string{"APP_DB_MAX_CONNS": "7", "APP_DB_HOSTS": "a,b", "APP_DB_INNER": "{max: 9}", "APP_DB_LEVEL": "WARN", "APP_DB_NAME": ""}
-	args := []string{"-db.debug", "-db.ports", "3", "-db.ports", "4,5", "-db.timeout", "3s", "-db.labels", "{b: y}"}
+	args := []string{"-db.debug", "-db.ports", "3", "-db.ports", "[4, 5]", "-db.timeout", "3s", "-db.labels", "{b: y}"}
 	type result struct {
 		Value   tagCfg
 		Infos   []Info
@@ -824,7 +830,7 @@ func TestBindTagsUsage(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Var(&def.Timeout).Override(time.Second, "admin"); err != nil {
+	if err := g.Var(&def.Timeout).Override(t.Context(), time.Second, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := g.Load(); got.Addr != ":9090" || got.Timeout != time.Second || got.Derived != "d" {

@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"flag"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -16,8 +17,13 @@ import (
 
 // PrintDefaults writes the help of the settings of s to w, in the layout
 // of package flag: first the flags of the FlagSet that are not vars (see
-// [WithFlags]), such as that of [WithFilesFlag], then the vars, grouped
-// by the first part of their keys, those without a dot first. Each var
+// [WithFlags]), such as that of [WithFilesFlag], then the vars, those
+// without a dot in their key first, grouped under headings: the
+// innermost section of a [Set.Bind] that holds the var, followed by the
+// section's usage tag (see "Config structs" in the package docs), or else
+// the first part of its key. The headings follow the order of keys, a
+// section right before the sections it holds; a section with a usage tag
+// and no var of its own heads the first section it holds. Each var
 // shows:
 //
 //   - its flag (or its key, without WithFlags) and the type of its value,
@@ -53,11 +59,17 @@ import (
 func (s *Set) PrintDefaults(w io.Writer) {
 	s.mu.Lock()
 	entries := slices.Clone(s.entries)
+	sections := maps.Clone(s.sections)
 	s.mu.Unlock()
-	// Vars without a dot in their key first, then the groups, in key order.
+	// The heading of each var, then the vars without one first, then the
+	// headings in the order of their parts (a.b right after a), each with
+	// its vars in key order.
+	groups := make(map[entry]string, len(entries))
+	for _, e := range entries {
+		groups[e] = helpGroup(e.common().key, sections)
+	}
 	slices.SortFunc(entries, func(a, b entry) int {
-		ka, kb := a.common().key, b.common().key
-		return cmp.Or(compareBool(strings.Contains(ka, "."), strings.Contains(kb, ".")), cmp.Compare(ka, kb))
+		return cmp.Or(compareParts(groups[a], groups[b]), cmp.Compare(a.common().key, b.common().key))
 	})
 	var b strings.Builder
 	if s.flags != nil {
@@ -77,14 +89,24 @@ func (s *Set) PrintDefaults(w io.Writer) {
 		})
 	}
 	group, blank := "", b.Len() > 0 // blank: a blank line goes before the next section
+	written := map[string]bool{}    // the headings written
 	for i, e := range entries {
 		base := e.common()
-		if g, _, found := strings.Cut(base.key, "."); found && g != group {
+		if g := groups[e]; g != "" && g != group {
 			if blank {
 				b.WriteByte('\n')
 			}
 			group = g
-			b.WriteString(g + ":\n")
+			// The sections that hold g and have no var of their own, whose
+			// usage would be lost otherwise, head it.
+			for j := range len(g) {
+				if k := g[:j]; g[j] == '.' && !written[k] && sections[k] != "" {
+					writeHeading(&b, k, sections[k])
+					written[k] = true
+				}
+			}
+			writeHeading(&b, g, sections[g])
+			written[g] = true
 		} else if i == 0 && blank {
 			b.WriteByte('\n')
 		}
@@ -125,6 +147,16 @@ func (s *Set) PrintDefaults(w io.Writer) {
 		writeHelp(&b, name, typ, usage, extra)
 	}
 	_, _ = io.WriteString(w, b.String())
+}
+
+// writeHeading writes the heading of the section key in the help, with
+// its usage if any.
+func writeHeading(b *strings.Builder, key, usage string) {
+	b.WriteString(key + ":")
+	if usage != "" {
+		b.WriteString(" " + strings.ReplaceAll(usage, "\n", " "))
+	}
+	b.WriteByte('\n')
 }
 
 // writeHelp writes the help of one flag or var, in the layout of package
@@ -219,6 +251,43 @@ func typeName(t reflect.Type) string {
 		return "mapping"
 	}
 	return "value"
+}
+
+// helpGroup returns the heading of the var key in the help: the key of
+// the innermost section of a Bind that holds it, in sections, or else the
+// first part of the key, or "" for a key without a dot.
+func helpGroup(key string, sections map[string]string) string {
+	for k := key; ; {
+		i := strings.LastIndexByte(k, '.')
+		if i < 0 {
+			break
+		}
+		k = k[:i]
+		if _, ok := sections[k]; ok {
+			return k
+		}
+	}
+	first, _, _ := strings.Cut(key, ".")
+	if first == key {
+		return ""
+	}
+	return first
+}
+
+// compareParts orders the keys a and b by their parts, so that a key comes
+// right before the keys under it: "a" < "a.b" < "a-b".
+func compareParts(a, b string) int {
+	for {
+		pa, ra, moreA := strings.Cut(a, ".")
+		pb, rb, moreB := strings.Cut(b, ".")
+		if c := cmp.Compare(pa, pb); c != 0 {
+			return c
+		}
+		if !moreA || !moreB {
+			return compareBool(moreA, moreB)
+		}
+		a, b = ra, rb
+	}
 }
 
 // compareBool orders false before true.

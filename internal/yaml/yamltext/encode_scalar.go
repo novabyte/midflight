@@ -131,12 +131,19 @@ func (e *Encoder) writeKey(name string, unique, plain bool) error {
 }
 
 // plainKey reports whether name can be written as a plain implicit key in
-// block context that resolves to a string. Such a key is written as is.
+// block context that resolves to a string, and is not the merge key of
+// YAML 1.1 (see mergeKey). Such a key is written as is.
 func plainKey(name string) bool {
 	f := analyzeScalar(name)
 	return len(name) <= maxImplicitKey && f&sfInvalidUTF8 == 0 &&
-		plainKeyOK(f, false) && resolvePlain(name) == KindString
+		plainKeyOK(f, false) && resolvePlain(name) == KindString && name != mergeKey
 }
+
+// mergeKey is the text of a merge key of YAML 1.1. YAML 1.2 reads a plain
+// << key as a string, but a YAML 1.1 reader takes it for a merge key (and
+// package midflight refuses it), so the Encoder quotes an untagged string
+// key << unless its token requests the plain style.
+const mergeKey = "<<"
 
 // emptyScalar reports whether a scalar written with the given style and
 // output text is an empty value, as the omitempty option of package yaml
@@ -270,7 +277,7 @@ func (s *encoderState) chooseStyle(t *Token, text string, f scalarFlags, ctx nod
 			return StyleLiteral, text, nil
 		}
 	}
-	if plain && (tagged || resolvePlain(text) == KindString) {
+	if plain && (tagged || resolvePlain(text) == KindString && !(ctx.key && text == mergeKey)) {
 		return StylePlain, text, nil
 	}
 	if f&sfBackslashOrQuote != 0 && singleQuotedOK(f) {

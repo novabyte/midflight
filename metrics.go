@@ -32,12 +32,15 @@ import (
 type MetricsHooks struct {
 	// Read is called by the goroutine of each Init or Reload that reads
 	// the sources, success or not. For Init, and the first successful
-	// read after a failed Init, it comes once the observers have run;
-	// for other reloads, possibly before them. A read stopped by its
-	// context is a failed read; an Init or Reload whose context is done
-	// before it reads is not reported.
+	// read after a failed Init, it comes once the observers have run, or
+	// once its context is done while it waits for them; for other
+	// reloads, possibly before them. A read stopped by its context, also
+	// while it waits for another update to apply its values, is a failed
+	// read; an Init or Reload whose context is done before it reads, also
+	// while it waits for another reload, is not reported.
 	//   - trigger: what read the sources.
-	//   - d: how long reading the sources and applying them took.
+	//   - d: how long reading the sources and applying them took, waits
+	//     for other updates included.
 	//   - changes: the number of values changed; 0 if the read failed.
 	//   - err: the error of a failed read, which changed nothing. It may
 	//     hold the panic of a check or an unmarshaler, never one of an
@@ -55,8 +58,8 @@ type MetricsHooks struct {
 	// override, the clearing of an override, a Set.Update (once for all
 	// its changes) or a flag is refused. Errors of Init and Reload go to
 	// Read. Errors of the program, not of values, are not reported:
-	// unknown keys, flags set after Init, and calls that get
-	// ErrReentrant.
+	// unknown keys, flags set after Init, calls that get ErrReentrant,
+	// and calls whose context is done before they apply anything.
 	//   - key: the key of the var. For Set.Update, the var whose change
 	//     was refused; if the checks of the Set refused the update, its
 	//     only var, or "" if it changes several.

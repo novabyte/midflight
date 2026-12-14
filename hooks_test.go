@@ -22,6 +22,13 @@ func withBeforeUpdate(fn func()) Option {
 	return Option{func(o *options) { hooksOf(o).beforeUpdate = fn }}
 }
 
+// withAfterRead returns an Option that makes Set.reload call fn once it has
+// read the sources, before it takes updateMu to apply them, while it holds
+// readMu. It lets a test start a newer read in between.
+func withAfterRead(fn func()) Option {
+	return Option{func(o *options) { hooksOf(o).afterRead = fn }}
+}
+
 // withMaxQueue returns an Option that replaces maxQueue with n: the number
 // of notifications that may wait before they are folded (see Set.enqueue).
 // It lets a test fold after a few updates.

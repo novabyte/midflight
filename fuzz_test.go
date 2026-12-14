@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/novabyte/midflight/internal/yaml/yamltext"
 )
 
 // FuzzText sets the vars of several Sets of many types from the same text:
@@ -32,9 +35,14 @@ import (
 // changes nothing before Init. Every source reads the text the same way:
 // an accepted text gives the same value through each, with its source and
 // origin (a list flag given twice holds twice the items, another flag the
-// value of one occurrence), and a rejected one the same error. The value
-// survives a round trip through its text form. Errors of secret vars are
-// redacted and do not show the text.
+// value of one occurrence), and a rejected one the same error. The one
+// exception is a text that the environment and Tx.Patch read as several
+// items separated by commas (see splitsAtCommas): a flag reads it as one
+// item (see checkOneItem). A text that is null (see base.nullText) sets
+// nothing through every source: the var keeps its default, and Tx.Patch
+// clears the override, of which there is none. The value survives a round
+// trip through its text form. Errors of secret vars are redacted and do
+// not show the text.
 //
 // For most types each Set also has the var that Set.Bind makes for a
 // field bound from its usage tag (a Var[any], see Var.typ), made Dynamic.
@@ -58,12 +66,17 @@ func FuzzText(f *testing.F) {
 		"!!str 1", "&a 1", "*a", "&a [1, *a]", "[1, {a: b}]", "{a: [1, 2], b: {c: d}}",
 		"0x10", "0o17", "-0x10", ".nan", ".NaN", ".inf", "-.inf", "-0", "-0.0",
 		"1e309", "-1e309", "4.9e-324", "18446744073709551615", "-9223372036854775808",
-		"~", "!!null", "!!int 1", "!!float 1", "!!binary aGk=", "'quoted'",
+		"~", "!!null", "null # c", "--- null", "!!null ''", "&a ~", "null\n---\nnull", "!!str null", "'null'",
+		"!!int 1", "!!float 1", "!!binary aGk=", "'quoted'",
 		"\"d\\u00e9\\x00\"", "|\n  block\n", ">\n  folded\n", "? a\n: 1", "a: 1\nb: 2",
 		"- 1\n- 2", "%YAML 1.2\n--- 1", "--- 1\n--- 2", "{x: 1, x: 2}", "[", "{",
 		"\ufeff1", "\t1", "1 # c", "\r\n", "a\x00b", "\x00", "\xff\xfe", "a\xc3",
 		"DEBUG-4", "info+2", "ERROR+9223372036854775807", "::1", "fe80::1%eth0",
 		"-2562047h47m16.854775808s", ".5s", "[redacted]", "invalid value",
+		// Bools (TestBoolText).
+		"t", "F", "True", "0", " 1 ", "tRUE",
+		// Merge keys (TestMergeKeys).
+		"{<<: {x: 1}}", "{'<<': 1}", "{\"<<\": {x: 1}}", "[{<<: {x: 1}}]", "<<: 1", "!!str <<",
 		strings.Repeat("a", 1100), strings.Repeat("a: ", 400) + "1",
 		"[" + strings.Repeat("1, ", 300) + "1]", strings.Repeat("[", 1000),
 		strings.Repeat("- ", 100) + "1", strings.Repeat("1,", 300) + "1",
@@ -93,9 +106,15 @@ func FuzzText(f *testing.F) {
 				t.Fatalf("Init with the flags set to %q: %v", text, err)
 			}
 		}
+		var items oneItems
 		for i, tf := range flagVars {
-			checkFlag(t, tf, text, overrides[i], flags[i])
-			checkRepeated(t, repeatedVars[i], text, overrides[i])
+			if !splitsAtCommas(tf, text) {
+				checkFlag(t, tf, text, overrides[i], flags[i])
+				checkRepeated(t, repeatedVars[i], text, overrides[i])
+				continue
+			}
+			once := checkOneItem(t, tf, text, flags[i], &items)
+			checkRepeated(t, repeatedVars[i], text, once)
 		}
 		checkEnv(t, vars, text, overrides)
 		checkPatched(t, patched, pfs, patchedVars, text, overrides, flags)
@@ -113,7 +132,7 @@ func checkReported(t *testing.T, s *Set, reported *opCalls, overrides []textResu
 	syncSet(t, s)
 	var want []opCall
 	for _, r := range overrides {
-		if r.err == nil {
+		if r.err == nil && !r.none {
 			want = append(want, opCall{"fuzz", []OverrideOp{r.op}}, opCall{"admin", []OverrideOp{clearOp(r.op.Key)}})
 		}
 	}
@@ -128,7 +147,7 @@ func checkReported(t *testing.T, s *Set, reported *opCalls, overrides []textResu
 func checkApply(t *testing.T, s *Set, vars []textVar, text string, overrides []textResult) {
 	t.Helper()
 	apply := func(op OverrideOp) error {
-		return s.Update("fuzz", func(tx *Tx) error {
+		return s.Update(context.Background(), "fuzz", func(tx *Tx) error {
 			tx.Apply(op)
 			return nil
 		})
@@ -144,6 +163,10 @@ func checkApply(t *testing.T, s *Set, vars []textVar, text string, overrides []t
 			if tf.e.state() != before {
 				t.Errorf("Apply of a patch (%q, %q) failed but changed the value: %v", tf.key, text, err)
 			}
+		case want.none:
+			if tf.e.state() != before {
+				t.Errorf("Apply of a patch (%q, %q), which sets nothing, changed the value", tf.key, text)
+			}
 		default:
 			checkApplied(t, tf, text, SourceOverride, "fuzz")
 			if goString(tf.value()) != goString(want.value) {
@@ -153,7 +176,7 @@ func checkApply(t *testing.T, s *Set, vars []textVar, text string, overrides []t
 		if err := clearKey(s, tf.key, "admin"); err != nil {
 			t.Fatalf("ClearOverride(%q): %v", tf.key, err)
 		}
-		if want.err != nil {
+		if want.err != nil || want.none {
 			continue
 		}
 		if err := apply(want.op); err != nil {
@@ -190,6 +213,12 @@ func checkPatched(t *testing.T, s *Set, flagSet *flag.FlagSet, vars []textVar, t
 	}
 	for i, tf := range vars {
 		if overrides[i].err != nil || flags[i] != nil {
+			continue
+		}
+		if overrides[i].none {
+			if src := entryInfo(tf.e).Source; src != SourceDefault {
+				t.Errorf("%s set to %q, which sets nothing, as a flag and an override: source %v", tf.key, text, src)
+			}
 			continue
 		}
 		checkApplied(t, tf, text, SourceOverride, "fuzz")
@@ -312,16 +341,18 @@ func checkTagged(t *testing.T, vars []textVar, text string, overrides []textResu
 		}
 		got, want := overrides[i], overrides[index[key]]
 		if (got.err == nil) != (want.err == nil) || got.err != nil && strings.ReplaceAll(got.err.Error(), tf.key, key) != want.err.Error() ||
-			goString(got.value) != goString(want.value) {
+			got.none != want.none || goString(got.value) != goString(want.value) {
 			t.Errorf("Override(%q, %q) = %s, %v; the var of the type gives %s, %v", tf.key, text, goString(got.value), got.err, goString(want.value), want.err)
 		}
 	}
 }
 
-// A textResult is the outcome of an override: its error, or its value and
-// its operation as Set.Overrides lists it.
+// A textResult is the outcome of an override: its error, none if the text
+// set nothing (it is null), or its value and its operation as
+// Set.Overrides lists it.
 type textResult struct {
 	err   error
+	none  bool
 	value any
 	op    OverrideOp
 }
@@ -334,12 +365,23 @@ func checkOverride(t *testing.T, s *Set, tf textVar, text string) textResult {
 	before := tf.e.state()
 	var r textResult
 	r.err = patch(s, tf.key, text, "fuzz")
-	if r.err != nil {
+	switch {
+	case r.err != nil:
 		if tf.e.state() != before {
 			t.Errorf("Override(%q, %q) failed but changed the value: %v", tf.key, text, r.err)
 		}
 		checkRedacted(t, tf, text, prefix, r.err)
-	} else {
+	case tf.e.common().nullText(text):
+		// It clears the override, of which there is none. The text must be
+		// a YAML null, which the var reads as its zero value.
+		r.none = true
+		if tf.e.state() != before || len(s.Overrides()) > 0 {
+			t.Errorf("Override(%q, %q), which sets nothing, changed the value or made an override", tf.key, text)
+		}
+		if v, err := parseText(tf.e, text); err != nil || reflect.ValueOf(v).IsValid() && !reflect.ValueOf(v).IsZero() {
+			t.Errorf("%s: %q sets nothing, but reads as %s, %v, not the zero value", tf.key, text, goString(v), err)
+		}
+	default:
 		checkApplied(t, tf, text, SourceOverride, "fuzz")
 		// Keep the value, not its text, so that values holding unique
 		// handles (the zone of a netip.Addr) keep the same handle.
@@ -395,9 +437,9 @@ func checkRepeatedFlag(t *testing.T, flags *flag.FlagSet, tf textVar, text strin
 // the pairs of the second occurrence replace the same ones).
 func checkRepeated(t *testing.T, tf textVar, text string, override textResult) {
 	t.Helper()
-	if override.err != nil {
+	if override.err != nil || override.none {
 		if src := entryInfo(tf.e).Source; src != SourceDefault {
-			t.Errorf("flag %s given twice as %q failed but Init applied a value from %v", tf.key, text, src)
+			t.Errorf("flag %s given twice as %q failed or set nothing, but Init applied a value from %v", tf.key, text, src)
 		}
 		return
 	}
@@ -445,9 +487,9 @@ func checkEnv(t *testing.T, vars []textVar, text string, overrides []textResult)
 	}
 	for i, tf := range envVars {
 		switch {
-		case text == "":
+		case text == "" || overrides[i].none:
 			if src := entryInfo(tf.e).Source; src != SourceDefault {
-				t.Errorf("%s set to an empty variable: source %v", tf.key, src)
+				t.Errorf("%s set to %q, an empty or null variable: source %v", tf.key, text, src)
 			}
 		case failed[tf.key]:
 		case overrides[i].err != nil:
@@ -466,6 +508,12 @@ func checkEnv(t *testing.T, vars []textVar, text string, overrides []textResult)
 func checkFlag(t *testing.T, tf textVar, text string, override textResult, flagErr error) {
 	t.Helper()
 	prefix := "midflight: " + tf.key + ": "
+	if override.none {
+		if src := entryInfo(tf.e).Source; flagErr != nil || src != SourceDefault {
+			t.Errorf("flag %s set to %q, which sets nothing: error %v, source %v", tf.key, text, flagErr, src)
+		}
+		return
+	}
 	if flagErr == nil {
 		checkApplied(t, tf, text, SourceFlag, "-"+tf.key)
 	} else if src := entryInfo(tf.e).Source; src != SourceDefault {
@@ -480,6 +528,67 @@ func checkFlag(t *testing.T, tf textVar, text string, override textResult, flagE
 	case override.err == nil && goString(tf.value()) != goString(override.value):
 		t.Errorf("%s set to %q: Override gives %s, flag %s", tf.key, text, goString(override.value), goString(tf.value()))
 	}
+}
+
+// splitsAtCommas reports whether the environment and Tx.Patch read text,
+// as the value of tf, as items separated by commas, more than one, where
+// a flag reads it as one item (see Var.parseList): text that holds a
+// comma, for a list of simple values, unless it is null or a valid YAML
+// list.
+func splitsAtCommas(tf textVar, text string) bool {
+	return tf.e.common().commas && strings.Contains(text, ",") && !isNull(text) &&
+		(!isListText(text) || syntaxError(text) != nil)
+}
+
+// oneItems holds an initialized Set like that of the vars of FuzzText,
+// made on first use, which checkOneItem overrides with YAML lists of one
+// item.
+type oneItems struct {
+	s    *Set
+	vars map[string]textVar
+}
+
+// checkOneItem checks tf after Init applied its flag, set from text with
+// the error flagErr, where the environment and Tx.Patch read text as
+// several items (see splitsAtCommas). It returns the result of the flag,
+// as that of an override. An accepted flag gives a list of one item. For
+// a list of text values (strings and encoding.TextUnmarshaler types), and
+// text that does not start with "[", that item is the text trimmed of
+// spaces: the flag must be accepted if and only if Tx.Patch accepts the
+// YAML list of that item quoted, and give the same value.
+func checkOneItem(t *testing.T, tf textVar, text string, flagErr error, items *oneItems) textResult {
+	t.Helper()
+	r := textResult{err: flagErr}
+	if flagErr == nil {
+		checkApplied(t, tf, text, SourceFlag, "-"+tf.key)
+		r.value = tf.value()
+		if n := reflect.ValueOf(r.value).Len(); n != 1 {
+			t.Errorf("flag %s set to %q gives %d items, want 1: %s", tf.key, text, n, goString(r.value))
+		}
+	} else if src := entryInfo(tf.e).Source; src != SourceDefault {
+		t.Errorf("flag %s set to %q failed but Init applied a value from %v", tf.key, text, src)
+	}
+	quoted, err := yamltext.AppendQuote(nil, strings.TrimSpace(text))
+	if err != nil || isListText(text) || !isTextType(reflect.TypeOf(tf.value()).Elem()) {
+		return r
+	}
+	if items.s == nil {
+		var vars []textVar
+		items.s, _, vars = newTextSet(t, true, nil)
+		items.vars = make(map[string]textVar)
+		for _, v := range vars {
+			items.vars[v.key] = v
+		}
+	}
+	list := "[" + string(quoted) + "]"
+	want := checkOverride(t, items.s, items.vars[tf.key], list)
+	switch {
+	case (want.err == nil) != (flagErr == nil):
+		t.Errorf("flag %s set to %q: error %v; Tx.Patch of %q gives %v", tf.key, text, flagErr, list, want.err)
+	case flagErr == nil && goString(r.value) != goString(want.value):
+		t.Errorf("flag %s set to %q gives %s; Tx.Patch of %q gives %s", tf.key, text, goString(r.value), list, goString(want.value))
+	}
+	return r
 }
 
 // checkApplied checks the source and origin of tf, set from text, and

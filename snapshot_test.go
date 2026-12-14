@@ -36,7 +36,7 @@ func TestSnapshot(t *testing.T) {
 	if again := s.Snapshot(); again != snap {
 		t.Error("Snapshot changed without an update")
 	}
-	a.Override(2, "")
+	a.Override(t.Context(), 2, "")
 	if a.In(snap) != 1 {
 		t.Errorf("a snapshot changed: a=%d", a.In(snap))
 	}
@@ -158,24 +158,24 @@ func TestSetCheck(t *testing.T) {
 	t.Run("override", func(t *testing.T) {
 		t.Parallel()
 		s, lo, hi, _ := newPoolSet(t)
-		wantError(t, hi.Override(0, "admin"), "midflight: pool.min 1 exceeds pool.max 0")
+		wantError(t, hi.Override(t.Context(), 0, "admin"), "midflight: pool.min 1 exceeds pool.max 0")
 		wantError(t, patch(s, "pool.min", "11", "admin"), "midflight: pool.min 11 exceeds pool.max 10")
 		wantValue(t, lo, 1, SourceFile)
 		wantValue(t, hi, 10, SourceFile)
-		if err := hi.Override(50, "admin"); err != nil {
+		if err := hi.Override(t.Context(), 50, "admin"); err != nil {
 			t.Fatal(err)
 		}
-		if err := lo.Override(40, "admin"); err != nil {
+		if err := lo.Override(t.Context(), 40, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		// Clearing the override of max would reveal 10, below min.
-		wantError(t, hi.ClearOverride("admin"), "midflight: pool.min 40 exceeds pool.max 10")
+		wantError(t, hi.ClearOverride(t.Context(), "admin"), "midflight: pool.min 40 exceeds pool.max 10")
 		wantError(t, clearKey(s, "pool.max", "admin"), "midflight: pool.min 40 exceeds pool.max 10")
 		wantValue(t, hi, 50, SourceOverride)
-		if err := lo.ClearOverride("admin"); err != nil {
+		if err := lo.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
-		if err := hi.ClearOverride("admin"); err != nil {
+		if err := hi.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, hi, 10, SourceFile)
@@ -281,7 +281,7 @@ func TestSetCheck(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		a.Override(2, "")
+		a.Override(t.Context(), 2, "")
 		if want := []string{"1 1 1", "2 1 1"}; !equal(seen, want) {
 			t.Errorf("seen %q, want %q", seen, want)
 		}
@@ -304,7 +304,7 @@ func TestSetCheck(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		err := a.Override(13, "admin")
+		err := a.Override(t.Context(), 13, "admin")
 		wantPanic(t, err, "boom", "", "")
 		wantError(t, err, `midflight: panic: boom (read a from override "admin")`)
 		wantValue(t, a, 1, SourceFile)
@@ -315,11 +315,11 @@ func TestSetCheck(t *testing.T) {
 		replaceFile(t, path, "a: 13\n")
 		wantPanic(t, s.Reload(t.Context()), "boom", "", "")
 		wantValue(t, a, 1, SourceFile)
-		if err := a.Override(2, "admin"); err != nil { // nothing left locked
+		if err := a.Override(t.Context(), 2, "admin"); err != nil { // nothing left locked
 			t.Fatal(err)
 		}
 		boomAt = 1
-		wantPanic(t, a.ClearOverride("admin"), "boom", "", "") // would reveal 1
+		wantPanic(t, a.ClearOverride(t.Context(), "admin"), "boom", "", "") // would reveal 1
 		wantValue(t, a, 2, SourceOverride)
 		r.wantPanics(t, "/set_check", "/set_check", "/set_check")
 		r.mu.Lock()
@@ -346,9 +346,11 @@ func TestSetCheck(t *testing.T) {
 // TestSetCheckLoad checks that a Set check that reads with Var.Load or
 // Group.Load, which return the running values instead of those of the
 // update, fails the first successful read of the sources (Init, or a Reload
-// after a failed Init), whatever the form of the check. Load called by other
-// goroutines during a check does not fail it. After that first read, such a
-// check gets the running values and refuses no update because of them.
+// after a failed Init), whatever the form of the check, and every later
+// update whose run calls Load, with an error that shows neither the check's
+// own error nor a value. Load called by other goroutines during a check
+// does not fail it. Before, a call after the first read went unnoticed, and
+// the check's error could show the running value of a secret.
 func TestSetCheckLoad(t *testing.T) {
 	t.Parallel()
 	type vars struct {
@@ -407,7 +409,7 @@ func TestSetCheckLoad(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := v.a.Override(5, "admin"); err != nil {
+				if err := v.a.Override(t.Context(), 5, "admin"); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -444,37 +446,33 @@ func TestSetCheckLoad(t *testing.T) {
 		t.Parallel()
 		s := New(WithLogger(discard))
 		a := s.Define("a", 1, "", Dynamic())
-		b := s.Define("b", 2, "", Dynamic())
-		var seen []int
+		b := s.Define("b", "s3cret-b", "", Dynamic(), Secret())
 		s.Check(func(snap *Snapshot) error {
-			// A branch not taken at startup: the mistake goes unnoticed.
+			// A branch not taken at startup.
 			if a.In(snap) > 1 {
-				seen = append(seen, b.Load())
-			}
-			if a.In(snap) > 5 {
-				return fmt.Errorf("a above 5 with b %d", b.Load())
+				return fmt.Errorf("a above 1 with b %s", b.Load())
 			}
 			return nil
 		})
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.Override(5, "admin"); err != nil {
+		const want = `midflight: check read b with Load, which returns the running value instead of the value of the update: ` +
+			`read it with In on the Snapshot given to the check (read a from override "admin")`
+		for i := range 2 { // every run
+			err := a.Override(t.Context(), 5+i, "admin")
+			if err == nil || err.Error() != want {
+				t.Errorf("Override %d: %v, want %q", i, err, want)
+			}
+			wantValue(t, a, 1, SourceDefault)
+		}
+		// The check read a through In, so an update of b alone does not run
+		// it.
+		if err := b.Override(t.Context(), "s3cret-2", "admin"); err != nil {
 			t.Fatal(err)
 		}
-		wantValue(t, a, 5, SourceOverride)
-		// The check read only a through In, so the update of b does not run
-		// it. If it ran, it would get the running value of b, 2, not the
-		// updated one.
-		if err := b.Override(3, "admin"); err != nil {
+		if err := a.Override(t.Context(), 0, "admin"); err != nil { // the branch is not taken
 			t.Fatal(err)
-		}
-		err := a.Override(6, "admin")
-		if err == nil || err.Error() != `midflight: a above 5 with b 3 (read a from override "admin")` {
-			t.Errorf("Override: %v", err)
-		}
-		if want := []int{2, 3}; !slices.Equal(seen, want) {
-			t.Errorf("the check read b %v, want %v", seen, want)
 		}
 	})
 }
@@ -528,7 +526,7 @@ func TestSnapshotChunks(t *testing.T) {
 	if start.early || len(start.chunks) != 4 || len(start.chunks[3]) != 5 {
 		t.Fatalf("after Init: early %v, %d chunks", start.early, len(start.chunks))
 	}
-	if err := vars[chunkSize+1].Override(-1, "admin"); err != nil {
+	if err := vars[chunkSize+1].Override(t.Context(), -1, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	next := s.Snapshot()
@@ -537,7 +535,7 @@ func TestSnapshotChunks(t *testing.T) {
 			t.Errorf("chunk %d shared %v", c, same)
 		}
 	}
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(vars[0], -2)
 		tx.Override(vars[n-1], -3)
 		return nil
@@ -563,7 +561,7 @@ func TestSnapshotChunks(t *testing.T) {
 		t.Errorf("chunk 2 copied, or chunk 3 of %d states", len(last.chunks[3]))
 	}
 	// An update that changes no state stores no Snapshot.
-	if err := vars[5].Override(5, "admin"); err != nil {
+	if err := vars[5].Override(t.Context(), 5, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if s.Snapshot() == last {
@@ -603,10 +601,10 @@ func TestSnapshotNoLock(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override(2, "admin"); err != nil {
+	if err := a.Override(t.Context(), 2, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Var(&def.N).Override(3, "admin"); err != nil {
+	if err := g.Var(&def.N).Override(t.Context(), 3, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
@@ -681,12 +679,12 @@ func TestSetCheckVars(t *testing.T) {
 	t.Run("update", func(t *testing.T) {
 		t.Parallel()
 		_, lo, _, limit, path := newSet(t)
-		err := lo.Override(11, "admin")
+		err := lo.Override(t.Context(), 11, "admin")
 		wantError(t, err, `midflight: pool.min 11 exceeds pool.max 10 (read pool.min from override "admin", pool.max from file `+strconv.Quote(path+":1:21")+`)`,
 			`midflight: pool.min 11 and pool.max 10 exceed pool.limit 20 (read pool.min from override "admin", pool.max from file `+strconv.Quote(path+":1:21")+`)`)
 		wantValue(t, lo, 1, SourceFile)
-		wantError(t, limit.Override(10, "admin"), "midflight: pool.min 1 and pool.max 10 exceed pool.limit 10 (read")
-		if err := lo.Override(5, "admin"); err != nil {
+		wantError(t, limit.Override(t.Context(), 10, "admin"), "midflight: pool.min 1 and pool.max 10 exceed pool.limit 10 (read")
+		if err := lo.Override(t.Context(), 5, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 5, SourceOverride)
@@ -719,11 +717,11 @@ func TestSetCheckVars(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Redacted even when the user changes, as the check read the secret.
-		err := user.Override("cret", "")
+		err := user.Override(t.Context(), "cret", "")
 		if err == nil || err.Error() != `midflight: check failed (redacted, as it read the secret db.password) (read db.user from override "")` {
 			t.Errorf("Override: %v", err)
 		}
-		err = pass.Override("s3cret-app", "")
+		err = pass.Override(t.Context(), "s3cret-app", "")
 		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "redacted") {
 			t.Errorf("Override: %v", err)
 		}
@@ -757,4 +755,72 @@ func TestSetCheckOrder(t *testing.T) {
 	if want := []string{"Check vars", "Group.Check", "Check", "Check var"}; !slices.Equal(ran, want) {
 		t.Errorf("ran %q, want %q", ran, want)
 	}
+}
+
+// TestGoroutineID checks that goroutineID reads the ID of the calling
+// goroutine from its stack trace: not 0, the same on each call, and
+// different on another goroutine. If the format of the stack trace
+// changed, the detection of Load in a check would fall back to inCheck,
+// which cannot tell the checks of two Sets apart.
+func TestGoroutineID(t *testing.T) {
+	t.Parallel()
+	id := goroutineID()
+	if id == 0 || goroutineID() != id {
+		t.Fatalf("goroutineID() = %d, then %d", id, goroutineID())
+	}
+	var other uint64
+	var wg sync.WaitGroup
+	wg.Go(func() { other = goroutineID() })
+	wg.Wait()
+	if other == 0 || other == id {
+		t.Errorf("goroutineID() on another goroutine = %d, on this one %d", other, id)
+	}
+}
+
+// TestSetCheckLoadOtherSet checks that the detection of Load in a Set check
+// is specific to the Set and the goroutine that runs its checks. A check
+// of Set A that loads a var of Set B while B runs its own checks on
+// another goroutine does not fail B's update, nor A's: the var is not part
+// of A's update. Before, the detection was one flag per Set, and any
+// goroutine that ran a check of any Set counted, so B's Init failed with
+// "check read x with Load".
+func TestSetCheckLoadOtherSet(t *testing.T) {
+	t.Parallel()
+	b := New(WithLogger(discard))
+	bx := b.Define("x", 1, "", Dynamic())
+	in, rel := make(chan struct{}), make(chan struct{})
+	b.Check(func(s *Snapshot) error {
+		if bx.In(s) == 1 { // at Init
+			close(in)
+			<-rel
+		} else {
+			_ = bx.Load() // the detection holds for B's own checks
+		}
+		return nil
+	})
+	a := New(WithLogger(discard))
+	ay := a.Define("y", 1, "", Dynamic())
+	var loaded int
+	a.Check(func(s *Snapshot) error {
+		ay.In(s)
+		loaded = bx.Load()
+		return nil
+	})
+	if err := a.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { done <- b.Init(t.Context()) }()
+	<-in // B's check runs, on the goroutine of B's Init
+	if err := ay.Override(t.Context(), 2, "admin"); err != nil {
+		t.Errorf("A's check, which loads a var of B: %v", err)
+	}
+	close(rel)
+	if err := <-done; err != nil {
+		t.Errorf("B's Init, while A's check loads a var of B: %v", err)
+	}
+	if loaded != 1 {
+		t.Errorf("A's check loaded %d, want the running value 1", loaded)
+	}
+	wantError(t, bx.Override(t.Context(), 2, "admin"), "midflight: check read x with Load")
 }

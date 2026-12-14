@@ -19,6 +19,7 @@ func TestWriteKey(t *testing.T) {
 		"a", "foo_bar", "foo bar", "1", "0x10", "true", "null", "~", "", "-", "?", ":", "-a", "a:b", "a: b",
 		"a:", "#x", "x #y", "x#y", "a b ", " a", "a\nb", "a\tb", "é", "a\u2028", "a\xff", "- x", "? x",
 		"{a}", "[a]", "a,b", "!a", "&a", "*a", "'a'", `"a"`, "---", "--- x", "...", "%a", "@a", "`a",
+		"<<", "<<<", "<",
 		strings.Repeat("k", maxImplicitKey), strings.Repeat("k", maxImplicitKey+1),
 		strings.Repeat("é", maxImplicitKey/2+1),
 	}

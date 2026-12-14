@@ -58,7 +58,7 @@ func newTiedSet(t *testing.T, initialize bool) *tiedSet {
 		}
 		return nil
 	})
-	for _, err := range []error{ts.req.Override("set", "deploy"), ts.port.Override(81, "deploy")} {
+	for _, err := range []error{ts.req.Override(t.Context(), "set", "deploy"), ts.port.Override(t.Context(), 81, "deploy")} {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,15 +184,15 @@ func TestUpdateTogether(t *testing.T) {
 	t.Parallel()
 	ts := newTiedSet(t, true)
 	s := ts.s
-	wantError(t, ts.primary.Override("db-2", "admin"), `midflight: db.primary db-2 differs from db.replica db-1 (read db.primary from override "admin")`)
-	wantError(t, ts.replica.Override("db-2", "admin"), "midflight: db.primary db-1 differs from db.replica db-2")
+	wantError(t, ts.primary.Override(t.Context(), "db-2", "admin"), `midflight: db.primary db-2 differs from db.replica db-1 (read db.primary from override "admin")`)
+	wantError(t, ts.replica.Override(t.Context(), "db-2", "admin"), "midflight: db.primary db-1 differs from db.replica db-2")
 	wantError(t, patch(s, "db.primary", "db-2", "admin"), "midflight: db.primary db-2 differs")
 	if _, _, _, rejected := ts.delivered(t); len(rejected) != 3 {
 		t.Fatalf("rejected %q, want 3", rejected)
 	}
 
 	before := ts.enqueued()
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(ts.primary, "db-2")
 		tx.Patch("db.replica", "db-2")
 		tx.Override(ts.other, 7)
@@ -240,8 +240,8 @@ func TestUpdateTogether(t *testing.T) {
 
 	// Clearing one override alone fails the check too; clearing both
 	// together does not.
-	wantError(t, ts.primary.ClearOverride("admin"), "midflight: db.primary db-1 differs from db.replica db-2")
-	if err := s.Update("ops", func(tx *Tx) error {
+	wantError(t, ts.primary.ClearOverride(t.Context(), "admin"), "midflight: db.primary db-1 differs from db.replica db-2")
+	if err := s.Update(t.Context(), "ops", func(tx *Tx) error {
 		tx.ClearOverride(ts.primary.Key())
 		tx.ClearOverride("db.replica")
 		tx.ClearOverride(ts.other.Key())
@@ -370,7 +370,7 @@ func TestUpdateRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ts := newTiedSet(t, true)
-			if err := ts.s.Update("admin", func(tx *Tx) error {
+			if err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 				tx.Override(ts.primary, "db-2")
 				tx.Override(ts.replica, "db-2")
 				return nil
@@ -383,7 +383,7 @@ func TestUpdateRefused(t *testing.T) {
 			ts.rec.panics = nil
 			ts.rec.mu.Unlock()
 
-			err := ts.s.Update("admin", func(tx *Tx) error {
+			err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 				tx.Override(ts.other, 50) // valid, but must not apply either
 				tx.Override(ts.replica, "db-2")
 				tc.change(ts, tx)
@@ -430,7 +430,7 @@ func TestUpdateFunction(t *testing.T) {
 	state, enqueued := ts.state(), ts.enqueued()
 	errStop := errors.New("stop")
 	var kept []*Tx
-	err := ts.s.Update("admin", func(tx *Tx) error {
+	err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 		kept = append(kept, tx)
 		tx.Override(ts.other, 5)
 		tx.Override(ts.primary, "db-2")
@@ -446,7 +446,7 @@ func TestUpdateFunction(t *testing.T) {
 				t.Errorf("Update panicked with %v, want the panic of its function", r)
 			}
 		}()
-		ts.s.Update("admin", func(tx *Tx) error {
+		ts.s.Update(context.Background(), "admin", func(tx *Tx) error {
 			kept = append(kept, tx)
 			tx.Override(ts.other, 6)
 			panic("fn bug")
@@ -480,7 +480,7 @@ func TestUpdateMisuse(t *testing.T) {
 	ts := newTiedSet(t, true)
 	other := New(WithLogger(discard))
 	foreign := other.Define("db.primary", "x", "", Dynamic())
-	wantPanicMsg(t, "midflight: Set.Update called with a nil function", func() { ts.s.Update("admin", nil) })
+	wantPanicMsg(t, "midflight: Set.Update called with a nil function", func() { ts.s.Update(context.Background(), "admin", nil) })
 	for _, tc := range []struct {
 		msg string
 		fn  func(tx *Tx)
@@ -488,7 +488,7 @@ func TestUpdateMisuse(t *testing.T) {
 		{"midflight: Tx.Override called with db.primary, a var of another Set", func(tx *Tx) { tx.Override(foreign, "y") }},
 		{"midflight: Tx.Override called with a nil Var", func(tx *Tx) { tx.Override((*Var[int])(nil), 1) }},
 	} {
-		err := ts.s.Update("admin", func(tx *Tx) error {
+		err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 			tx.Override(ts.other, 9)
 			wantPanicMsg(t, tc.msg, func() { tc.fn(tx) })
 			return errors.New("stop")
@@ -505,7 +505,7 @@ func TestUpdateMisuse(t *testing.T) {
 		defer func() { done <- recover() }()
 		tx.Override(ts.other, 3)
 	}()
-	if err := ts.s.Update("admin", func(tx *Tx) error {
+	if err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(ts.other, 2)
 		started <- tx
 		return nil
@@ -527,7 +527,7 @@ func TestUpdateMisuse(t *testing.T) {
 func TestUpdateLastWins(t *testing.T) {
 	t.Parallel()
 	ts := newTiedSet(t, true)
-	if err := ts.s.Update("admin", func(tx *Tx) error {
+	if err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(ts.other, 10)
 		tx.Override(ts.primary, "db-9")
 		tx.Patch("other", "200") // fails its check, but a later change replaces it
@@ -548,7 +548,7 @@ func TestUpdateLastWins(t *testing.T) {
 	if want := []string{"other=20, db.primary=db-2, db.replica=db-2 admin"}; !slices.Equal(ops, want) {
 		t.Errorf("OnOverride reported %q, want %q", ops, want)
 	}
-	if err := ts.s.Update("admin", func(tx *Tx) error {
+	if err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(ts.other, 30)
 		tx.ClearOverride("other")
 		return nil
@@ -591,7 +591,7 @@ func TestUpdateEmpty(t *testing.T) {
 			return nil
 		},
 	} {
-		if err := s.Update("admin", fn); err != nil {
+		if err := s.Update(t.Context(), "admin", fn); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -629,7 +629,7 @@ func TestUpdateUnblocksReload(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(primary, "db-2")
 		tx.Override(replica, "db-2")
 		return nil
@@ -642,9 +642,9 @@ func TestUpdateUnblocksReload(t *testing.T) {
 	for range 2 {
 		wantError(t, s.Reload(t.Context()), `midflight: db.standby is db.replica (read db.primary from override "admin", db.replica from override "admin", db.standby from file "c.yaml:1:45")`)
 	}
-	wantError(t, primary.ClearOverride("admin"), "db.primary db-1 differs from db.replica db-2")
-	wantError(t, replica.ClearOverride("admin"), "db.primary db-2 differs from db.replica db-1")
-	if err := s.Update("admin", func(tx *Tx) error {
+	wantError(t, primary.ClearOverride(t.Context(), "admin"), "db.primary db-1 differs from db.replica db-2")
+	wantError(t, replica.ClearOverride(t.Context(), "admin"), "db.primary db-2 differs from db.replica db-1")
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.ClearOverride(primary.Key())
 		tx.ClearOverride(replica.Key())
 		return nil
@@ -697,17 +697,17 @@ func TestUpdateBeforeInit(t *testing.T) {
 	s.OnOverride(t.Context(), ops.record)
 
 	before := s.overrides
-	wantError(t, s.Update("deploy", func(tx *Tx) error {
+	wantError(t, s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(primary, "db-2")
 		tx.Override(port, 5000)
 		return nil
 	}), "midflight: port: 5000 is not between 1 and 1000")
-	wantError(t, s.Update("deploy", func(tx *Tx) error {
+	wantError(t, s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(primary, "db-2")
 		tx.Patch("db", "{port: x}")
 		return nil
 	}), "midflight: db: ")
-	if err := s.Update("deploy", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(primary, "db-2")
 		return errors.New("stop")
 	}); err == nil {
@@ -716,7 +716,7 @@ func TestUpdateBeforeInit(t *testing.T) {
 	if s.overrides != before {
 		t.Fatal("a failed update before Init was staged")
 	}
-	if err := s.Update("deploy", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(primary, "db-2")
 		tx.Override(replica, "db-2")
 		tx.Override(port, 900)
@@ -750,14 +750,14 @@ func TestUpdateBeforeInit(t *testing.T) {
 func TestUpdateBeforeInitChecked(t *testing.T) {
 	t.Parallel()
 	ts := newTiedSet(t, false)
-	if err := ts.s.Update("deploy", func(tx *Tx) error {
+	if err := ts.s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(ts.primary, "db-2")
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	wantError(t, ts.s.Init(t.Context()), `midflight: db.primary db-2 differs from db.replica db-1 (read db.primary from override "deploy")`)
-	if err := ts.s.Update("deploy", func(tx *Tx) error {
+	if err := ts.s.Update(t.Context(), "deploy", func(tx *Tx) error {
 		tx.Override(ts.replica, "db-2")
 		return nil
 	}); err != nil {
@@ -783,7 +783,7 @@ func TestUpdateReentrant(t *testing.T) {
 	var inner []error
 	c := s.Define("c", 0, "", Dynamic(), Check(func(v int) error {
 		if v == 2 {
-			inner = append(inner, s.Update("check", func(tx *Tx) error { tx.Override(a, 2); return nil }))
+			inner = append(inner, s.Update(context.Background(), "check", func(tx *Tx) error { tx.Override(a, 2); return nil }))
 		}
 		return nil
 	}))
@@ -791,7 +791,7 @@ func TestUpdateReentrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	reentryWithin(t, "Update", func() {
-		if err := s.Update("admin", func(tx *Tx) error { tx.Override(c, 2); return nil }); err != nil {
+		if err := s.Update(context.Background(), "admin", func(tx *Tx) error { tx.Override(c, 2); return nil }); err != nil {
 			t.Error(err)
 		}
 	})
@@ -811,12 +811,12 @@ func TestUpdateReentrant(t *testing.T) {
 	errs := make(chan error, 1)
 	b.Observe(t.Context(), func(c Change[int]) {
 		if c.Value == 5 {
-			errs <- s.Update("observer", func(tx *Tx) error { tx.Override(a, 5); return nil })
+			errs <- s.Update(context.Background(), "observer", func(tx *Tx) error { tx.Override(a, 5); return nil })
 		}
 	})
 	var seen []int
 	a.Observe(t.Context(), func(c Change[int]) { seen = append(seen, c.Value) })
-	if err := s.Update("admin", func(tx *Tx) error { tx.Override(b, 5); return nil }); err != nil {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error { tx.Override(b, 5); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	reentryWithin(t, "Update by an observer", func() {
@@ -853,13 +853,13 @@ func TestUpdateGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Max is restart-only, since it is bound from its tag alone.
-	wantError(t, s.Update("admin", func(tx *Tx) error {
+	wantError(t, s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(g.Var(&def.Min), 5)
 		tx.Patch("pool.max", "10")
 		return nil
 	}), "midflight: pool.max: restart-only")
-	wantError(t, g.Var(&def.Min).Override(5, "admin"), "midflight: pool: min exceeds max")
-	if err := s.Update("admin", func(tx *Tx) error {
+	wantError(t, g.Var(&def.Min).Override(t.Context(), 5, "admin"), "midflight: pool: min exceeds max")
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(g.Var(&def.Min), 2)
 		return nil
 	}); err != nil {
@@ -916,9 +916,9 @@ func TestUpdateSecrets(t *testing.T) {
 		func(tx *Tx) { tx.Patch("pin", secret) },
 		func(tx *Tx) { tx.Override(frag, fragile{N: 13}) },
 	} {
-		errs = append(errs, s.Update("admin", func(tx *Tx) error { fn(tx); return nil }))
+		errs = append(errs, s.Update(t.Context(), "admin", func(tx *Tx) error { fn(tx); return nil }))
 	}
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(token, secret)
 		tx.Override(other, secret)
 		tx.Override(pass, Redact(secret))
@@ -971,7 +971,7 @@ func TestUpdateConcurrent(t *testing.T) {
 		wg.Go(func() {
 			for i := range 50 {
 				v := fmt.Sprintf("db-%d-%d", g, i)
-				if err := ts.s.Update(fmt.Sprint("g", g), func(tx *Tx) error {
+				if err := ts.s.Update(context.Background(), fmt.Sprint("g", g), func(tx *Tx) error {
 					tx.Override(ts.primary, v)
 					tx.Patch("db.replica", v)
 					tx.Override(ts.other, i)
@@ -980,12 +980,12 @@ func TestUpdateConcurrent(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if err := ts.other.Override(i%100, "single"); err != nil {
+				if err := ts.other.Override(context.Background(), i%100, "single"); err != nil {
 					t.Error(err)
 					return
 				}
 				if i%10 == 0 {
-					if err := ts.s.Update("clear", func(tx *Tx) error {
+					if err := ts.s.Update(context.Background(), "clear", func(tx *Tx) error {
 						tx.ClearOverride(ts.primary.Key())
 						tx.ClearOverride("db.replica")
 						return nil
@@ -1026,7 +1026,7 @@ func TestUpdateLogsNoValues(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Update("admin", func(tx *Tx) error { tx.Override(a, 4242); return nil }); err != nil {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error { tx.Override(a, 4242); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -1059,7 +1059,7 @@ func TestUpdateManyVars(t *testing.T) {
 	}
 	var calls opCalls
 	s.OnOverride(context.Background(), calls.record)
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		for i := n - 1; i >= 0; i-- {
 			tx.Override(vars[i], -1)
 		}
@@ -1100,7 +1100,7 @@ func BenchmarkUpdate(b *testing.B) {
 				b.Fatal(err)
 			}
 			for i := 0; b.Loop(); i++ {
-				err := s.Update("bench", func(tx *Tx) error {
+				err := s.Update(b.Context(), "bench", func(tx *Tx) error {
 					for _, v := range vars {
 						tx.Override(v, i)
 					}

@@ -51,7 +51,7 @@ func TestOnOverride(t *testing.T) {
 	})
 
 	// Overrides before Init are part of startup: not reported.
-	for _, err := range []error{a.Override(20, "deploy"), a.ClearOverride("deploy"), a.Override(30, "deploy"), port.Override(81, "deploy")} {
+	for _, err := range []error{a.Override(t.Context(), 20, "deploy"), a.ClearOverride(t.Context(), "deploy"), a.Override(t.Context(), 30, "deploy"), port.Override(t.Context(), 81, "deploy")} {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,14 +63,14 @@ func TestOnOverride(t *testing.T) {
 	calls.want(t) // before and at Init: none
 
 	for _, change := range []func() error{
-		func() error { return a.Override(40, "peer:b") },
-		func() error { return a.Override(40, "peer:b") }, // the same value and origin again
-		func() error { return a.Override(40, "admin") },  // the origin alone
+		func() error { return a.Override(context.Background(), 40, "peer:b") },
+		func() error { return a.Override(context.Background(), 40, "peer:b") }, // the same value and origin again
+		func() error { return a.Override(context.Background(), 40, "admin") },  // the origin alone
 		func() error { return patch(s, "a", "45", "http") },
-		func() error { return a.ClearOverride("admin") },
-		func() error { return a.ClearOverride("admin") }, // nothing to clear
+		func() error { return a.ClearOverride(context.Background(), "admin") },
+		func() error { return a.ClearOverride(context.Background(), "admin") }, // nothing to clear
 		func() error { return clearKey(s, "a", "ops") },
-		func() error { return a.Override(5, "peer:c") },
+		func() error { return a.Override(context.Background(), 5, "peer:c") },
 		func() error { return clearKey(s, "a", "peer:c") },
 	} {
 		if err := change(); err != nil {
@@ -78,12 +78,12 @@ func TestOnOverride(t *testing.T) {
 		}
 		syncSet(t, s) // fn sees the Info of each operation
 	}
-	wantError(t, a.Override(101, "admin"), "is not between")
-	wantError(t, a.Override(60, "admin"), "a exceeds b")
-	wantError(t, a.Override(77, "admin"), "panic: check bug")
+	wantError(t, a.Override(t.Context(), 101, "admin"), "is not between")
+	wantError(t, a.Override(t.Context(), 60, "admin"), "a exceeds b")
+	wantError(t, a.Override(t.Context(), 77, "admin"), "panic: check bug")
 	wantError(t, patch(s, "a", "x", "admin"), "midflight: a: ")
-	wantError(t, port.Override(82, "admin"), "restart-only")
-	err := port.ClearOverride("ops")
+	wantError(t, port.Override(t.Context(), 82, "admin"), "restart-only")
+	err := port.ClearOverride(t.Context(), "ops")
 	if e, ok := errors.AsType[*Error](err); !ok || !errors.Is(err, ErrRestartOnly) || e.Key != "port" || e.Source != SourceOverride || e.Origin != "ops" {
 		t.Errorf("refused clear: %#v", err)
 	}
@@ -129,7 +129,7 @@ func TestOverrideOpKinds(t *testing.T) {
 	var calls opCalls
 	s.OnOverride(context.Background(), calls.record)
 
-	err := s.Update("admin", func(tx *Tx) error {
+	err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Patch("db", "{host: x}") // replaced by the patch below, in this position
 		tx.Patch("tags", "b, c")
 		tx.Override(token, "s3cret")
@@ -159,14 +159,14 @@ func TestOverrideOpKinds(t *testing.T) {
 
 	full := overrideDB{Host: "h", Port: 1, Tags: map[string]string{"k": "v"}, Password: Redact("s3cret-pw")}
 	for _, err := range []error{
-		db.Override(full, "peer:a"),
-		token.Override("s3cret-2", "admin"),
-		s.Update("admin", func(tx *Tx) error {
+		db.Override(t.Context(), full, "peer:a"),
+		token.Override(t.Context(), "s3cret-2", "admin"),
+		s.Update(t.Context(), "admin", func(tx *Tx) error {
 			tx.ClearOverride("db")
 			tx.ClearOverride("token")
 			return nil
 		}),
-		s.Update("admin", func(tx *Tx) error { tx.ClearOverride("token"); return nil }), // nothing to clear
+		s.Update(t.Context(), "admin", func(tx *Tx) error { tx.ClearOverride("token"); return nil }), // nothing to clear
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -226,13 +226,13 @@ func TestApplyReplays(t *testing.T) {
 	a.OnOverride(context.Background(), calls.record)
 	one := 1
 	for _, err := range []error{
-		va.db.Override(overrideDB{Host: "h", Tags: map[string]string{"x": "y"}, Password: Redact("s3cret")}, "admin"),
-		va.list.Override([]string{"p, q", "r"}, "admin"),
-		va.m.Override(map[string]*int{"one": &one}, "admin"),
-		va.secret.Override("s3cret: \"quoted\"", "admin"),
-		va.red.Override(Redact([]string{"s3cret-1", "s3cret-2"}), "admin"),
-		va.ptr.Override(nil, "admin"),
-		va.kv.Override(KeyValues{"B": "x,y=z"}, "admin"),
+		va.db.Override(t.Context(), overrideDB{Host: "h", Tags: map[string]string{"x": "y"}, Password: Redact("s3cret")}, "admin"),
+		va.list.Override(t.Context(), []string{"p, q", "r"}, "admin"),
+		va.m.Override(t.Context(), map[string]*int{"one": &one}, "admin"),
+		va.secret.Override(t.Context(), "s3cret: \"quoted\"", "admin"),
+		va.red.Override(t.Context(), Redact([]string{"s3cret-1", "s3cret-2"}), "admin"),
+		va.ptr.Override(t.Context(), nil, "admin"),
+		va.kv.Override(t.Context(), KeyValues{"B": "x,y=z"}, "admin"),
 		patch(a, "dur", "{y: 25}", "admin"),
 	} {
 		if err != nil {
@@ -245,7 +245,7 @@ func TestApplyReplays(t *testing.T) {
 		t.Fatalf("got %d calls, want 8: %v", len(got), got)
 	}
 	for _, c := range got {
-		if err := b.Update("peer:a", func(tx *Tx) error {
+		if err := b.Update(t.Context(), "peer:a", func(tx *Tx) error {
 			for _, op := range c.ops {
 				tx.Apply(op)
 			}
@@ -279,12 +279,12 @@ func TestApplyReplays(t *testing.T) {
 	if err := patch(a, "db", "{port: 9, tags: {t: null}}", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := va.list.ClearOverride("admin"); err != nil {
+	if err := va.list.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, a)
 	for _, c := range calls.take() {
-		if err := b.Update("peer:a", func(tx *Tx) error {
+		if err := b.Update(t.Context(), "peer:a", func(tx *Tx) error {
 			for _, op := range c.ops {
 				tx.Apply(op)
 			}
@@ -315,7 +315,7 @@ func TestApplyErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	apply := func(ops ...OverrideOp) error {
-		return s.Update("peer:x", func(tx *Tx) error {
+		return s.Update(context.Background(), "peer:x", func(tx *Tx) error {
 			for _, op := range ops {
 				tx.Apply(op)
 			}
@@ -343,7 +343,7 @@ func TestApplyErrors(t *testing.T) {
 	}
 	wantPanicMsg(t, "midflight: Tx.Apply called after the function given to Set.Update returned", func() {
 		var kept *Tx
-		s.Update("", func(tx *Tx) error { kept = tx; return nil })
+		s.Update(context.Background(), "", func(tx *Tx) error { kept = tx; return nil })
 		kept.Apply(replace("a", "1"))
 	})
 }
@@ -367,7 +367,7 @@ func TestOverrides(t *testing.T) {
 	if err := patch(s, "db", "{port: 5}", "deploy"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Update("deploy", func(tx *Tx) error { tx.Patch("port", "81"); return nil }); err != nil {
+	if err := s.Update(t.Context(), "deploy", func(tx *Tx) error { tx.Patch("port", "81"); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if ops := s.Overrides(); ops != nil {
@@ -376,10 +376,10 @@ func TestOverrides(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Override(7, "admin"); err != nil {
+	if err := b.Override(t.Context(), 7, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := token.Override("s3cret", "admin"); err != nil {
+	if err := token.Override(t.Context(), "s3cret", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	ops := s.Overrides()
@@ -392,7 +392,7 @@ func TestOverrides(t *testing.T) {
 	if err := peer.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := peer.Update("peer:s", func(tx *Tx) error {
+	if err := peer.Update(t.Context(), "peer:s", func(tx *Tx) error {
 		for _, op := range ops {
 			tx.Apply(op)
 		}
@@ -412,10 +412,10 @@ func TestOverrides(t *testing.T) {
 	if err := clearKey(s, "db", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Override(overrideDB{Port: 3}, "admin"); err != nil {
+	if err := db.Override(t.Context(), overrideDB{Port: 3}, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.ClearOverride("admin"); err != nil {
+	if err := b.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	want = []OverrideOp{replace("a.token", "s3cret"), replace("db", "{host: \"\", port: 3, tags: null, password: \"\"}")}
@@ -461,7 +461,7 @@ func TestOverrideMarshalBug(t *testing.T) {
 	var calls opCalls
 	s.OnOverride(context.Background(), calls.record)
 	for _, text := range []string{"panic", "fail"} {
-		if err := s.Update("admin", func(tx *Tx) error {
+		if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 			tx.Override(v, overrideMarshalBug(text))
 			tx.Override(w, 2)
 			return nil
@@ -469,7 +469,7 @@ func TestOverrideMarshalBug(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := v.Override("panic", "admin"); err != nil {
+	if err := v.Override(t.Context(), "panic", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
@@ -491,7 +491,7 @@ func TestOverrideMarshalBug(t *testing.T) {
 		}()
 		s.Overrides()
 	}()
-	if err := v.Override("fail", "admin"); err != nil {
+	if err := v.Override(t.Context(), "fail", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := s.Overrides(), []OverrideOp{replace("w", "2")}; !slices.Equal(got, want) {
@@ -532,14 +532,14 @@ func TestOnOverrideNotFolded(t *testing.T) {
 			<-hookRelease
 		}
 	})
-	if err := a.Override(1, "x"); err != nil {
+	if err := a.Override(t.Context(), 1, "x"); err != nil {
 		t.Fatal(err)
 	}
 	<-entered // the observer is busy with 1
-	if err := a.Override(9, "admin"); err != nil {
+	if err := a.Override(t.Context(), 9, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Override(7, "peer:b"); err != nil {
+	if err := a.Override(t.Context(), 7, "peer:b"); err != nil {
 		t.Fatal(err)
 	}
 	calls.want(t, opCall{"x", []OverrideOp{replace("a", "1")}}) // while the observer is busy
@@ -552,11 +552,11 @@ func TestOnOverrideNotFolded(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if err := a.Override(2, "slow"); err != nil {
+	if err := a.Override(t.Context(), 2, "slow"); err != nil {
 		t.Fatal(err)
 	}
 	<-hookEntered // fn is running, and Override does not wait for it
-	if err := a.Override(3, "fast"); err != nil {
+	if err := a.Override(t.Context(), 3, "fast"); err != nil {
 		t.Fatal(err)
 	}
 	close(hookRelease)
@@ -588,14 +588,14 @@ func TestOnOverridePanic(t *testing.T) {
 		}
 	})
 	s.OnOverride(context.Background(), func(string, []OverrideOp) { others++ })
-	if err := a.Override(1, "admin"); err != nil {
+	if err := a.Override(t.Context(), 1, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, a, 1, SourceOverride)
-	if err := a.ClearOverride("admin"); err != nil {
+	if err := a.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Update("admin", func(tx *Tx) error {
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(a, 2)
 		tx.Override(token, "s3cret")
 		return nil
@@ -643,14 +643,14 @@ func TestOnOverrideStop(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var byCtx []string
 		s.OnOverride(ctx, func(_ string, ops []OverrideOp) { byCtx = append(byCtx, ops[0].Text) })
-		a.Override(1, "")
+		a.Override(t.Context(), 1, "")
 		synctest.Wait() // delivered
 		cancel()
 		synctest.Wait() // stopped on the context.AfterFunc goroutine
-		a.Override(2, "")
+		a.Override(t.Context(), 2, "")
 		called := false
 		s.OnOverride(ctx, func(string, []OverrideOp) { called = true })()
-		a.Override(3, "")
+		a.Override(t.Context(), 3, "")
 		synctest.Wait()
 		if !slices.Equal(got, []string{"1"}) || !slices.Equal(byCtx, []string{"1"}) || called {
 			t.Errorf("got %v and %v, called %v; want [1], [1] and no call", got, byCtx, called)

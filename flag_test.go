@@ -68,8 +68,9 @@ func TestFlags(t *testing.T) {
 
 // TestFlagValueBeforeInit checks that a var's flag shows the parsed value
 // through String and Get before Init applies it, while the var still holds
-// its default. Repeated list flags show every occurrence and secrets are
-// hidden. Once the value changes, the flag shows the current value.
+// its default. Repeated list flags show every occurrence, each one item
+// unless it is a YAML list, and secrets are hidden. Once the value
+// changes, the flag shows the current value.
 func TestFlagValueBeforeInit(t *testing.T) {
 	t.Parallel()
 	flags := newFlags()
@@ -79,7 +80,7 @@ func TestFlagValueBeforeInit(t *testing.T) {
 	s.Define("limits", map[string]int{"a": 1}, "")
 	s.Define("token", "s3cret-def", "", Secret())
 	s.Define("name", "def", "")
-	if err := flags.Parse([]string{"-port=9090", "-tags", "x", "-tags=y, z", "-limits={b: 2}", "-token=s3cret-flag"}); err != nil {
+	if err := flags.Parse([]string{"-port=9090", "-tags", "x", "-tags=y, z", "-tags=[u, v]", "-limits={b: 2}", "-token=s3cret-flag"}); err != nil {
 		t.Fatal(err)
 	}
 	visit := func() map[string]string {
@@ -87,7 +88,7 @@ func TestFlagValueBeforeInit(t *testing.T) {
 		flags.Visit(func(f *flag.Flag) { got[f.Name] = fmt.Sprintf("%s %v", f.Value.String(), f.Value.(flag.Getter).Get()) })
 		return got
 	}
-	want := map[string]string{"port": "9090 9090", "tags": "[x, y, z] [x y z]", "limits": "{a: 1, b: 2} map[a:1 b:2]", "token": " "}
+	want := map[string]string{"port": "9090 9090", "tags": `[x, "y, z", u, v] [x y, z u v]`, "limits": "{a: 1, b: 2} map[a:1 b:2]", "token": " "}
 	if got := visit(); !maps.Equal(got, want) {
 		t.Errorf("before Init: %q, want %q", got, want)
 	}
@@ -102,7 +103,7 @@ func TestFlagValueBeforeInit(t *testing.T) {
 	if got := visit(); !maps.Equal(got, want) {
 		t.Errorf("after Init: %q, want %q", got, want)
 	}
-	if err := port.Override(1, "admin"); err != nil {
+	if err := port.Override(t.Context(), 1, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if got := flags.Lookup("port").Value.String(); got != "1" {
@@ -146,7 +147,7 @@ func TestFlagAfterInit(t *testing.T) {
 	wantError(t, flags.Parse([]string{"-limit=4"}), `invalid value "4" for flag -limit: midflight: -limit: `+msg)
 	wantValue(t, limit, 2, SourceFlag)
 	wantValue(t, port, 80, SourceDefault)
-	if err := limit.Override(4, "admin"); err != nil {
+	if err := limit.Override(t.Context(), 4, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
@@ -157,11 +158,14 @@ func TestFlagAfterInit(t *testing.T) {
 }
 
 // TestRepeatedFlags checks that a list flag may repeat, each occurrence
-// adding items, staged until Init replaces the default and environment
-// with them. The list is nil only if every occurrence is null (or ~), so
-// null and [] in any order give an empty list that reads back from its
-// text. A failed occurrence adds nothing, and other flags keep their last
-// occurrence.
+// adding one item, commas included, or the items of a YAML list, staged
+// until Init replaces the default and environment with them. An
+// occurrence that is null (or ~) adds nothing, so null and [] in any
+// order give an empty list that reads back from its text, and a flag
+// given only null sets nothing. A failed occurrence adds nothing, and
+// other flags keep their last occurrence, which sets nothing if null.
+// Before, an occurrence was split at commas, so -tags b,c gave two items,
+// and null gave a nil list.
 func TestRepeatedFlags(t *testing.T) {
 	t.Parallel()
 	flags := newFlags()
@@ -183,18 +187,21 @@ func TestRepeatedFlags(t *testing.T) {
 	nullEmpty := s.Define("null.empty", []string{"d"}, "")
 	emptyNull := s.Define("empty.null", []int{1}, "")
 	nulls := s.Define("nulls", []string{"d"}, "")
+	dropped := s.Define("dropped", 7, "")
 	err := flags.Parse([]string{
 		"-tags", "a", "-tags=b,c", "-tags", "[::1]:7970,[::2]:7970",
 		"-quoted", "[a, 'b,c']", "-quoted", "null", "-quoted", "d",
-		"-ports", "1,2", "-lists", "[[1]]", "-lists", "[[2], [3]]",
+		"-ports", "1", "-ports", "[2]", "-lists", "[[1]]", "-lists", "[[2], [3]]",
 		"-port", "1", "-port", "2", "-key", "aGk=", "-key", "Ynll", "-pair", "[1, 2]", "-pair", "[3, 4]",
 		"-null.empty", "null", "-null.empty", "[]", "-empty.null", "[]", "-empty.null", "~", "-nulls", "null", "-nulls", "~",
+		"-dropped", "5", "-dropped", "null",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, flags.Set("ports", "3,4"), "at most 3 ports")
+	wantError(t, flags.Set("ports", "[3, 4]"), "at most 3 ports")
 	wantError(t, flags.Set("ports", "x"), `item 1 of the list: yaml: cannot unmarshal YAML string "x" into Go int`)
+	wantError(t, flags.Set("ports", "3,4"), `item 1 of the list: yaml: cannot unmarshal YAML string "3,4" into Go int`)
 	if err := flags.Set("ports", "3"); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +219,7 @@ func TestRepeatedFlags(t *testing.T) {
 		want any
 		text string
 	}{
-		{tags, []string{"a", "b", "c", "[::1]:7970", "[::2]:7970"}, `[a, b, c, "[::1]:7970", "[::2]:7970"]`},
+		{tags, []string{"a", "b,c", "[::1]:7970,[::2]:7970"}, `[a, "b,c", "[::1]:7970,[::2]:7970"]`},
 		{quoted, []string{"a", "b,c", "d"}, `[a, "b,c", d]`},
 		{ports, []int{1, 2, 3}, "[1, 2, 3]"},
 		{lists, [][]int{{1}, {2}, {3}}, "[[1], [2], [3]]"},
@@ -221,7 +228,6 @@ func TestRepeatedFlags(t *testing.T) {
 		{pair, [2]int{3, 4}, "[3, 4]"},
 		{nullEmpty, []string{}, "[]"},
 		{emptyNull, []int{}, "[]"},
-		{nulls, []string(nil), "null"},
 	} {
 		info := tt.v.Info()
 		if !reflect.DeepEqual(info.Value, tt.want) || info.Text != tt.text || info.Source != SourceFlag || info.Origin != "-"+info.Key {
@@ -234,14 +240,19 @@ func TestRepeatedFlags(t *testing.T) {
 			t.Errorf("%s: text %q reads back as %#v, %v; want %#v", info.Key, info.Text, v, err, tt.want)
 		}
 	}
+	for _, v := range []interface{ Info() Info }{nulls, dropped} {
+		if info := v.Info(); info.Source != SourceDefault {
+			t.Errorf("%s given null last = %#v from %v, want its default", info.Key, info.Value, info.Source)
+		}
+	}
 	wantError(t, flags.Set("tags", "x"), "midflight: -tags: flags are read once, by Init; use Override to change a value at runtime")
 	if err := patch(s, "tags", "x,y", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tags.ClearOverride("admin"); err != nil {
+	if err := tags.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if got := tags.Load(); !slices.Equal(got, []string{"a", "b", "c", "[::1]:7970", "[::2]:7970"}) || tags.Info().Source != SourceFlag {
+	if got := tags.Load(); !slices.Equal(got, []string{"a", "b,c", "[::1]:7970,[::2]:7970"}) || tags.Info().Source != SourceFlag {
 		t.Errorf("tags after clearing the override = %q from %v, want the flag's", got, tags.Info().Source)
 	}
 }

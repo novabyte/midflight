@@ -42,7 +42,7 @@ func TestPrecedence(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Override(5, ""); err != nil {
+	if err := d.Override(t.Context(), 5, ""); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, z, 1, SourceDefault)
@@ -63,7 +63,7 @@ func TestPrecedence(t *testing.T) {
 	wantValue(t, c, 4, SourceFlag)
 	wantValue(t, d, 5, SourceOverride)
 
-	d.ClearOverride("admin")
+	d.ClearOverride(t.Context(), "admin")
 	wantValue(t, d, 4, SourceFlag)
 	if err := patch(s, "z", "6", ""); err != nil {
 		t.Fatal(err)
@@ -117,8 +117,8 @@ log:
 }
 
 // TestEmptyValues checks that an empty file value or environment variable
-// provides no value, while null, ~ and an empty quoted string provide the
-// zero value.
+// provides no value, and so do null and ~ (before, they gave the zero
+// value), while an empty quoted string provides the empty string.
 func TestEmptyValues(t *testing.T) {
 	// Not parallel: t.Setenv.
 	path := writeFile(t, "a:\nb: null\nc: ~\nd: ''\ninner:\n")
@@ -134,8 +134,8 @@ func TestEmptyValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantValue(t, a, 1, SourceDefault) // empty: no value
-	wantValue(t, b, 0, SourceFile)    // explicit null: zero value
-	wantValue(t, c, "", SourceFile)
+	wantValue(t, b, 1, SourceDefault) // explicit null: no value
+	wantValue(t, c, "x", SourceDefault)
 	wantValue(t, d, "", SourceFile)
 	wantValue(t, e, "x", SourceDefault) // empty variable: no value
 	wantValue(t, in, 1, SourceDefault)
@@ -439,15 +439,15 @@ func TestStaged(t *testing.T) {
 	if err := flags.Parse([]string{"-a=5", "-b=6"}); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, a.Override(20, "deploy"), "midflight: a: 20 is not between 0 and 10")
+	wantError(t, a.Override(t.Context(), 20, "deploy"), "midflight: a: 20 is not between 0 and 10")
 	wantError(t, patch(s, "c", "x", "deploy"), "midflight: c: yaml: cannot unmarshal")
-	if err := a.Override(7, "deploy"); err != nil { // fails the Set check, but only at Init
+	if err := a.Override(t.Context(), 7, "deploy"); err != nil { // fails the Set check, but only at Init
 		t.Fatal(err)
 	}
-	if err := c.Override(3, "deploy"); err != nil {
+	if err := c.Override(t.Context(), 3, "deploy"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ClearOverride("deploy"); err != nil {
+	if err := c.ClearOverride(t.Context(), "deploy"); err != nil {
 		t.Fatal(err)
 	}
 	snap := s.Snapshot()
@@ -470,7 +470,7 @@ func TestStaged(t *testing.T) {
 	if checks != 1 || !slices.Equal(calls, []int{0}) || len(batches) != 1 {
 		t.Errorf("failed Init: %d checks, calls %v, batches %q", checks, calls, batches)
 	}
-	if err := a.Override(6, "deploy"); err != nil { // still staged until a read succeeds
+	if err := a.Override(t.Context(), 6, "deploy"); err != nil { // still staged until a read succeeds
 		t.Fatal(err)
 	}
 	wantValue(t, a, 0, SourceDefault)
@@ -739,7 +739,7 @@ func TestInfoJSON(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := timeout.Override(90*time.Second, "admin"); err != nil {
+	if err := timeout.Override(t.Context(), 90*time.Second, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	b, err := json.Marshal(slices.Collect(s.All()))

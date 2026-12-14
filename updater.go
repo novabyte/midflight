@@ -84,7 +84,9 @@ func (s *Set) Run(ctx context.Context, updaters ...Updater) error {
 //   - A file that changes while being read is read again.
 //
 // Replace files atomically (write another file, then rename it): a file
-// removed, then written in several steps, may be read half written.
+// removed, then written in several steps, may be read half written. A
+// pipe or a device that Init read once (see "Files" in the package docs)
+// is not polled: its values change only with a restart.
 // Kubernetes never updates a ConfigMap mounted with subPath. With
 // [WithFS], a file without an identity (see WithFS) has changed when its
 // size, modification time or mode differs, and is read as a file changed
@@ -113,7 +115,9 @@ func (s *Set) Run(ctx context.Context, updaters ...Updater) error {
 // Panics fail the reload, or are logged once the values are applied, as
 // for Reload (see "Errors and panics" in the package docs). Watch does not
 // wait for the observers of a reload, so a slow observer does not delay
-// its polls. A reload in progress stops when ctx is done.
+// its polls. A reload in progress stops when ctx is done. While it reads
+// the files, even in a read that hangs, overrides do not wait for it (see
+// "Updaters" in the package docs).
 func Watch(interval time.Duration) Updater {
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -160,8 +164,9 @@ type watcher struct {
 // at once if its identity changed since the previous poll (or since it was
 // last read, for a file not seen then): a file replaced, a symbolic link
 // to another file, a file that appears or disappears. A missing optional
-// file is a version of its own (a nil FileInfo). changed records the files
-// it cannot stat in the status of s. s.mu must not be held.
+// file is a version of its own (a nil FileInfo). A file read once, such as
+// a pipe, is not polled (see readOnce). changed records the files it
+// cannot stat in the status of s. s.mu must not be held.
 func (w *watcher) changed(ctx context.Context, s *Set) bool {
 	s.mu.Lock()
 	files := slices.Clone(s.files)
@@ -170,6 +175,9 @@ func (w *watcher) changed(ctx context.Context, s *Set) bool {
 	ready, moving := false, false
 	var errs []error
 	for _, f := range files {
+		if f.once { // read once, by Init (see readOnce)
+			continue
+		}
 		info, err := stat(s.fsys, f.Path)
 		if err != nil && f.Optional && errors.Is(err, fs.ErrNotExist) {
 			info, err = nil, nil

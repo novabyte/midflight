@@ -279,7 +279,7 @@ func textLogger(buf *syncBuffer, trace bool) *slog.Logger {
 // patch overrides the var of key from text with origin, as an update of
 // one change (see Tx.Patch).
 func patch(s *Set, key, text, origin string) error {
-	return s.Update(origin, func(tx *Tx) error {
+	return s.Update(context.Background(), origin, func(tx *Tx) error {
 		tx.Patch(key, text)
 		return nil
 	})
@@ -288,7 +288,7 @@ func patch(s *Set, key, text, origin string) error {
 // clearKey clears the override of the var of key with origin, as an
 // update of one change (see Tx.ClearOverride).
 func clearKey(s *Set, key, origin string) error {
-	return s.Update(origin, func(tx *Tx) error {
+	return s.Update(context.Background(), origin, func(tx *Tx) error {
 		tx.ClearOverride(key)
 		return nil
 	})

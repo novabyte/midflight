@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -31,11 +32,14 @@ func (h reentryHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h reentryHandler) WithGroup(string) slog.Handler      { return h }
 
 // TestReentrantUpdate checks that an update made by code that an update runs
-// while holding updateMu (a var check, a Set check, a Group check, a WithEqual
-// function, the logger's handler), during Init or a later update, returns at
-// once an error that wraps ErrReentrant and changes nothing. The update
-// that runs the code succeeds. Before, the call waited forever for the lock
-// that its own goroutine held.
+// while holding updateMu (a Set check, a Group check, a WithEqual function,
+// the logger's handler), during Init or a later update, returns at once an
+// error that wraps ErrReentrant and changes nothing, and so do Init and
+// Reload called by a var check that Init or Reload runs on the values of
+// the files, before it takes updateMu (TestReentrantRead checks the
+// updates made there, which succeed). The update that runs the code
+// succeeds. Before, the call waited forever for the lock that its own
+// goroutine held.
 func TestReentrantUpdate(t *testing.T) {
 	t.Parallel()
 	type group struct {
@@ -46,14 +50,14 @@ func TestReentrantUpdate(t *testing.T) {
 		key       bool // the error is an *Error of the key other
 		fn        func(s *Set, other *Var[int]) error
 	}{
-		{"Var.Override", "Override of other called", true, func(_ *Set, v *Var[int]) error { return v.Override(1, "inner") }},
-		{"Var.ClearOverride", "ClearOverride of other called", true, func(_ *Set, v *Var[int]) error { return v.ClearOverride("inner") }},
+		{"Var.Override", "Override of other called", true, func(_ *Set, v *Var[int]) error { return v.Override(context.Background(), 1, "inner") }},
+		{"Var.ClearOverride", "ClearOverride of other called", true, func(_ *Set, v *Var[int]) error { return v.ClearOverride(context.Background(), "inner") }},
 		{"Tx.Patch", "Update called", false, func(s *Set, _ *Var[int]) error { return patch(s, "other", "1", "inner") }},
 		{"Tx.ClearOverride", "Update called", false, func(s *Set, _ *Var[int]) error { return clearKey(s, "other", "inner") }},
 		{"Reload", "Reload called", false, func(s *Set, _ *Var[int]) error { return s.Reload(t.Context()) }},
 		{"Init", "Init called", false, func(s *Set, _ *Var[int]) error { return s.Init(t.Context()) }},
 		{"Set.Update", "Update called", false, func(s *Set, v *Var[int]) error {
-			return s.Update("inner", func(tx *Tx) error { tx.Override(v, 1); return nil })
+			return s.Update(context.Background(), "inner", func(tx *Tx) error { tx.Override(v, 1); return nil })
 		}},
 	}
 	wheres := []string{"check of a var", "check of the Set", "Group.Check", "WithEqual function", "logger"}
@@ -66,6 +70,9 @@ func TestReentrantUpdate(t *testing.T) {
 		}
 		for _, when := range whens {
 			for _, op := range ops {
+				if where == "check of a var" && op.name != "Reload" && op.name != "Init" {
+					continue // runs before updateMu: see TestReentrantRead
+				}
 				t.Run(where+"/"+when+"/"+op.name, func(t *testing.T) {
 					t.Parallel()
 					var (
@@ -123,13 +130,13 @@ func TestReentrantUpdate(t *testing.T) {
 							return s.Reload(t.Context())
 						}
 					case "Override":
-						update = func() error { return target.Override(5, "outer") }
+						update = func() error { return target.Override(context.Background(), 5, "outer") }
 						if where == "WithEqual function" {
-							update = func() error { return eq.Override(reentryEqual{N: 2, hook: call}, "outer") }
+							update = func() error { return eq.Override(context.Background(), reentryEqual{N: 2, hook: call}, "outer") }
 						}
 					case "Update":
 						update = func() error {
-							return s.Update("outer", func(tx *Tx) error {
+							return s.Update(context.Background(), "outer", func(tx *Tx) error {
 								tx.Override(target, 5)
 								if where == "WithEqual function" {
 									tx.Override(eq, reentryEqual{N: 2, hook: call})
@@ -184,7 +191,7 @@ func TestReentrantUpdate(t *testing.T) {
 		var deep func(n int) error
 		deep = func(n int) error {
 			if n == 0 {
-				return a.Override(1, "inner")
+				return a.Override(context.Background(), 1, "inner")
 			}
 			return deep(n - 1)
 		}
@@ -242,7 +249,7 @@ func TestReentrantUnlocked(t *testing.T) {
 	var inner []error
 	x := s.Define("x", 0, "", Dynamic(), Check(func(v int) error {
 		if v != 0 {
-			inner = append(inner, other.Override(v, "check"))
+			inner = append(inner, other.Override(context.Background(), v, "check"))
 		}
 		return nil
 	}))
@@ -251,7 +258,7 @@ func TestReentrantUnlocked(t *testing.T) {
 	}
 	var err error
 	reentryWithin(t, "Override", func() {
-		err = x.Override(7, "admin")
+		err = x.Override(context.Background(), 7, "admin")
 	})
 	if err != nil {
 		t.Fatalf("Override: %v", err)
@@ -283,13 +290,13 @@ func TestReentrantConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	errA, errB := make(chan error, 1), make(chan error, 1)
-	go func() { errA <- a.Override(1, "first") }()
+	go func() { errA <- a.Override(context.Background(), 1, "first") }()
 	select {
 	case <-entered:
 	case <-time.After(reentryTimeout):
 		t.Fatal("the check did not run")
 	}
-	go func() { errB <- b.Override(2, "second") }()
+	go func() { errB <- b.Override(context.Background(), 2, "second") }()
 	select {
 	case err := <-errB:
 		t.Fatalf("Override of b returned %v while the check of the Override of a runs", err)
@@ -375,7 +382,7 @@ func TestReentrantSync(t *testing.T) {
 				t.Fatal(err)
 			}
 			armed.Store(true)
-			if err := a.Override(1, "admin"); err != nil {
+			if err := a.Override(t.Context(), 1, "admin"); err != nil {
 				t.Fatal(err)
 			}
 			reentryWithin(t, "the delivery", func() {
@@ -394,7 +401,7 @@ func TestReentrantSync(t *testing.T) {
 			// Later updates are still delivered.
 			var got []int
 			a.Observe(ctx, func(c Change[int]) { got = append(got, c.Value) })
-			if err := a.Override(2, "admin"); err != nil {
+			if err := a.Override(t.Context(), 2, "admin"); err != nil {
 				t.Fatal(err)
 			}
 			syncSet(t, s)
@@ -425,7 +432,7 @@ func TestReentrantSync(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		<-entered // the update waits to be delivered
@@ -456,7 +463,7 @@ func TestReentrantSync(t *testing.T) {
 		}
 		syncSet(t, s)
 		reentryWithin(t, "Override", func() {
-			if err := a.Override(1, "admin"); err != nil {
+			if err := a.Override(context.Background(), 1, "admin"); err != nil {
 				t.Error(err)
 			}
 		})
@@ -468,6 +475,87 @@ func TestReentrantSync(t *testing.T) {
 	})
 }
 
+// TestReentrantRead checks the calls made by code that a reload runs while
+// it reads the files, before it takes updateMu: an unmarshaler, a var
+// check or a WithClone function of a value of the files. An override made
+// there succeeds, as it does not wait for the reload, and the reload
+// applies its files with it. Reload, Init and Sync called
+// there return an error that wraps ErrReentrant, as they would wait for
+// the lock of reads that the reload holds, and change nothing.
+func TestReentrantRead(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"Override", "Reload", "Init", "Sync"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			fsys := &lockedFS{files: fstest.MapFS{"c.yaml": {Data: []byte("checked: 1\n")}}}
+			s := New(WithFS(fsys), WithFiles("c.yaml"), WithLogger(discard))
+			other := s.Define("other", 0, "", Dynamic())
+			var armed, fired atomic.Bool
+			var got error
+			s.Define("checked", 0, "", Dynamic(), Check(func(v int) error {
+				if v != 2 || !armed.Load() || !fired.CompareAndSwap(false, true) {
+					return nil
+				}
+				switch op {
+				case "Override":
+					got = other.Override(t.Context(), 7, "inner")
+				case "Reload":
+					got = s.Reload(t.Context())
+				case "Init":
+					got = s.Init(t.Context())
+				case "Sync":
+					// An override waits to be delivered, held by its observer.
+					got = s.Sync(t.Context())
+				}
+				return nil
+			}))
+			release := make(chan struct{})
+			var once sync.Once
+			other.Observe(t.Context(), func(c Change[int]) {
+				if c.Value == 3 {
+					<-release
+				}
+			})
+			defer once.Do(func() { close(release) })
+			if err := s.Init(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if op == "Sync" {
+				if err := other.Override(t.Context(), 3, "admin"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fsys.set("c.yaml", &fstest.MapFile{Data: []byte("checked: 2\n")})
+			armed.Store(true)
+			var err error
+			reentryWithin(t, "Reload", func() { err = s.Reload(t.Context()) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fired.Load() {
+				t.Fatal("the check did not run during the read")
+			}
+			once.Do(func() { close(release) })
+			wantValue(t, s.keys["checked"].(*Var[int]), 2, SourceFile)
+			if op == "Override" {
+				if got != nil {
+					t.Fatalf("Override during the read: %v", got)
+				}
+				wantValue(t, other, 7, SourceOverride)
+				return
+			}
+			if !errors.Is(got, ErrReentrant) {
+				t.Fatalf("%s during the read returned %v, want an error that wraps ErrReentrant", op, got)
+			}
+			if op == "Sync" {
+				wantError(t, got, "midflight: Sync called during an update, by a check or other code that the update runs")
+				return
+			}
+			wantError(t, got, "midflight: "+op+" called during an update, by a check or other code that the update runs: it would deadlock")
+		})
+	}
+}
+
 // TestGuardNames checks that the functions that stackFrames and inCheck find
 // by name have the names they look for. Renaming one would silently bring
 // back the deadlocks that ErrReentrant replaces, or stop the detection of
@@ -477,7 +565,7 @@ func TestGuardNames(t *testing.T) {
 	for _, fn := range []struct {
 		f    any
 		want string
-	}{{(*Set).updating, updatingName}, {(*Set).drain, drainName}, {(*Set).runChecks, runChecksName}} {
+	}{{(*Set).updating, updatingName}, {(*Set).reading, readingName}, {(*Set).drain, drainName}, {(*Set).runChecks, runChecksName}} {
 		if got := runtime.FuncForPC(reflect.ValueOf(fn.f).Pointer()).Name(); got != fn.want {
 			t.Errorf("function named %q, want %q", got, fn.want)
 		}
@@ -540,7 +628,7 @@ func TestReentrantDeep(t *testing.T) {
 	var checkErr, syncErr error
 	s.Check(func(snap *Snapshot) error {
 		if a.In(snap) == 1 {
-			deep(deepFrames, func() { checkErr = b.Override(1, "inner") })
+			deep(deepFrames, func() { checkErr = b.Override(context.Background(), 1, "inner") })
 		}
 		return nil
 	})
@@ -557,7 +645,7 @@ func TestReentrantDeep(t *testing.T) {
 		t.Fatal(err)
 	}
 	reentryWithin(t, "Override", func() {
-		if err := a.Override(1, "admin"); err != nil {
+		if err := a.Override(context.Background(), 1, "admin"); err != nil {
 			t.Error(err)
 		}
 	})
@@ -565,7 +653,7 @@ func TestReentrantDeep(t *testing.T) {
 		t.Errorf("Override deep in a check: %v, want an error that wraps ErrReentrant", checkErr)
 	}
 	reentryWithin(t, "the delivery", func() {
-		if err := b.Override(2, "admin"); err != nil {
+		if err := b.Override(context.Background(), 2, "admin"); err != nil {
 			t.Error(err)
 		}
 		wait, cancel := context.WithTimeout(context.Background(), reentryTimeout)

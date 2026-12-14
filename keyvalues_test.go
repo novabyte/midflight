@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // TestKeyValuesFiles reproduces how Nakama merges its runtime environment,
@@ -18,7 +19,8 @@ import (
 //
 // It also checks that a reload merges the flag onto the new files, that a
 // mapping also gives pairs (null deletes a pair, an empty value changes
-// nothing), that null gives nil, that observers see each change, that a
+// nothing), that a null for the whole var keeps the pairs of the files
+// before it (before, it gave nil), that observers see each change, that a
 // restart-only var keeps its value, that reads are copies, and that
 // invalid pairs fail at their position and change nothing.
 func TestKeyValuesFiles(t *testing.T) {
@@ -61,7 +63,7 @@ func TestKeyValuesFiles(t *testing.T) {
 	}{
 		{"runtime:\n  env: {B: \"5\", E: e}\n", KeyValues{"A": "9", "B": "5", "D": "4", "E": "e"}},
 		{"runtime:\n  env: {B: null, E: f, G:}\n", KeyValues{"A": "9", "D": "4", "E": "f"}},
-		{"runtime:\n  env: null\n", KeyValues{"A": "9", "D": "4"}},
+		{"runtime:\n  env: null\n", KeyValues{"A": "9", "B": "2", "D": "4"}},
 	} {
 		replaceFile(t, b, step.file)
 		if err := s.Reload(t.Context()); err != nil {
@@ -72,7 +74,7 @@ func TestKeyValuesFiles(t *testing.T) {
 			t.Errorf("after %q: runtime.env = %#v, want %#v", step.file, got, step.want)
 		}
 	}
-	if len(seen) != 4 || !reflect.DeepEqual(seen[3], KeyValues{"A": "9", "D": "4"}) {
+	if len(seen) != 4 || !reflect.DeepEqual(seen[3], KeyValues{"A": "9", "B": "2", "D": "4"}) {
 		t.Errorf("observer calls %#v", seen)
 	}
 
@@ -137,8 +139,9 @@ func TestKeyValuesSecret(t *testing.T) {
 
 // TestKeyValuesText checks the text of a KeyValues var through Tx.Patch.
 // Text not starting with "[" is one KEY=VALUE pair taken as is (commas
-// and later "=" kept), a YAML list gives several pairs, null gives nil,
-// and pairs merge onto the value below. A pair without "=" or with an
+// and later "=" kept), a YAML list gives several pairs, null sets nothing
+// (it clears the override, so the value below stays; before, it gave
+// nil), and pairs merge onto the value below. A pair without "=" or with an
 // empty key, a non-string list item and invalid text are errors. The text
 // of a value reads back as the value.
 func TestKeyValuesText(t *testing.T) {
@@ -157,8 +160,8 @@ func TestKeyValuesText(t *testing.T) {
 		{"[A=1, B=2, A=3]", KeyValues{"A": "3", "B": "2", "X": "0"}, ""},
 		{` ["C=x=y", "F=a,b"]`, KeyValues{"C": "x=y", "F": "a,b", "X": "0"}, ""},
 		{"[]", KeyValues{"X": "0"}, ""},
-		{"null", nil, ""},
-		{" ~ ", nil, ""},
+		{"null", KeyValues{"X": "0"}, ""},
+		{" ~ ", KeyValues{"X": "0"}, ""},
 		{"nope", nil, `"nope" is not a KEY=VALUE pair (a pair is KEY=VALUE; several are [A=1, B=2])`},
 		{"", nil, `"" is not a KEY=VALUE pair`},
 		{"{A: 1}", nil, `"{A: 1}" is not a KEY=VALUE pair`},
@@ -250,13 +253,42 @@ func TestKeyValuesSources(t *testing.T) {
 	if err := s3.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, dyn.Override(KeyValues{"": "x"}, "admin"), "midflight: dyn: a key-value pair has an empty key")
+	wantError(t, dyn.Override(t.Context(), KeyValues{"": "x"}, "admin"), "midflight: dyn: a key-value pair has an empty key")
 	given := KeyValues{"A": "1"}
-	if err := dyn.Override(given, "admin"); err != nil {
+	if err := dyn.Override(t.Context(), given, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	given["A"] = "changed"
 	if got := dyn.Load(); got["A"] != "1" {
 		t.Errorf("the value given to Override is shared: %#v", got)
+	}
+}
+
+// TestKeyValuesFieldNull checks that a null, or no value, for a KeyValues
+// field of a struct var keeps the pairs of the files before, as for any
+// field, without calling its unmarshaler, while a mapping deletes the pair
+// of a null key. Before, both gave nil.
+func TestKeyValuesFieldNull(t *testing.T) {
+	t.Parallel()
+	type runtime struct{ Env KeyValues }
+	for _, tt := range []struct {
+		local string
+		want  KeyValues
+	}{
+		{"rt: {env: null}\n", KeyValues{"A": "1", "B": "2"}},
+		{"rt:\n  env:\n", KeyValues{"A": "1", "B": "2"}},
+		{"rt: {env: {A: null, C: '3'}}\n", KeyValues{"B": "2", "C": "3"}},
+	} {
+		fsys := fstest.MapFS{}
+		setFile(fsys, "base.yaml", "rt: {env: [A=1, B=2]}\n")
+		setFile(fsys, "local.yaml", tt.local)
+		s := New(WithFiles("base.yaml", "local.yaml"), WithFS(fsys), WithLogger(discard))
+		rt := s.Define("rt", runtime{}, "")
+		if err := s.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := rt.Load().Env; !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("after %q: env = %#v, want %#v", tt.local, got, tt.want)
+		}
 	}
 }

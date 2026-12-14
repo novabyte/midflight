@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -70,30 +71,30 @@ func TestSetCheckSkip(t *testing.T) {
 		}
 	}
 	step("Init", s.Init(t.Context()), "a", "none", "group")
-	step("override of b", b.Override(1, "admin"), "none")
-	step("override of a", a.Override(1, "admin"), "a", "none")
-	step("same override of a", a.Override(1, "admin"), "none") // the same value, a new state
-	step("override of c", c.Override(5, "admin"), "none")
-	step("override of n", n.Override(1, "admin"), "none", "group")
-	step("refused: override of a", a.Override(-1, "admin"), "a", "none")
+	step("override of b", b.Override(t.Context(), 1, "admin"), "none")
+	step("override of a", a.Override(t.Context(), 1, "admin"), "a", "none")
+	step("same override of a", a.Override(t.Context(), 1, "admin"), "none") // the same value, a new state
+	step("override of c", c.Override(t.Context(), 5, "admin"), "none")
+	step("override of n", n.Override(t.Context(), 1, "admin"), "none", "group")
+	step("refused: override of a", a.Override(t.Context(), -1, "admin"), "a", "none")
 	// The last run failed, so the check runs, though a is unchanged.
-	step("override of b after a failure", b.Override(2, "admin"), "a", "none")
-	step("override of b once passed", b.Override(3, "admin"), "none")
-	step("override of a above 10", a.Override(11, "admin"), "a", "none") // reads c, 5
-	step("override of c", c.Override(7, "admin"), "a", "none")
-	step("refused: override of c above 10", c.Override(30, "admin"), "a", "none")
-	step("clear of b", b.ClearOverride("admin"), "a", "none")
-	step("clear of b again", b.ClearOverride("admin"), "none")
-	step("update of b and n", s.Update("admin", func(tx *Tx) error {
+	step("override of b after a failure", b.Override(t.Context(), 2, "admin"), "a", "none")
+	step("override of b once passed", b.Override(t.Context(), 3, "admin"), "none")
+	step("override of a above 10", a.Override(t.Context(), 11, "admin"), "a", "none") // reads c, 5
+	step("override of c", c.Override(t.Context(), 7, "admin"), "a", "none")
+	step("refused: override of c above 10", c.Override(t.Context(), 30, "admin"), "a", "none")
+	step("clear of b", b.ClearOverride(t.Context(), "admin"), "a", "none")
+	step("clear of b again", b.ClearOverride(t.Context(), "admin"), "none")
+	step("update of b and n", s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(b, 4)
 		tx.Override(n, 2)
 		return nil
 	}), "none", "group")
-	step("refused: update of n", s.Update("admin", func(tx *Tx) error {
+	step("refused: update of n", s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Override(n, -2)
 		return nil
 	}), "none", "group")
-	step("override of b after a failed group", b.Override(5, "admin"), "none", "group")
+	step("override of b after a failed group", b.Override(t.Context(), 5, "admin"), "none", "group")
 }
 
 // TestSetCheckSkipRefused checks that a check that passed on the values of
@@ -123,14 +124,14 @@ func TestSetCheckSkipRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first check passes on a 7, the second refuses it.
-	wantError(t, a.Override(7, "admin"), "a is 7")
+	wantError(t, a.Override(t.Context(), 7, "admin"), "a is 7")
 	before := first
 	// The first check passed on a 7, but a is 0: it must run on b 6.
-	wantError(t, b.Override(6, "admin"), "b above 5 while a is 0")
+	wantError(t, b.Override(t.Context(), 6, "admin"), "b above 5 while a is 0")
 	if first != before+1 {
 		t.Errorf("the first check ran %d times, want 1", first-before)
 	}
-	if err := c.Override(1, "admin"); err != nil {
+	if err := c.Override(t.Context(), 1, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, b, 0, SourceDefault)
@@ -164,7 +165,7 @@ func TestSetCheckSkipRestart(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Override(2, "admin"); err != nil {
+	if err := b.Override(t.Context(), 2, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	calls, restarts = 0, 0
@@ -187,7 +188,7 @@ func TestSetCheckSkipRestart(t *testing.T) {
 	if calls != 1 || restarts != 2 {
 		t.Errorf("the checks ran %d and %d times, want once and twice", calls, restarts)
 	}
-	if err := b.ClearOverride("admin"); err != nil {
+	if err := b.ClearOverride(t.Context(), "admin"); err != nil {
 		t.Fatal(err)
 	}
 	fsys["c.yaml"].Data = []byte("a: 3\nb: 3\nother: 2\n")
@@ -203,10 +204,10 @@ func TestSetCheckSkipRestart(t *testing.T) {
 	// The first check passed on the running b 3, so an update of other
 	// skips it and one of b runs it.
 	calls = 0
-	if err := other.Override(5, "admin"); err != nil {
+	if err := other.Override(t.Context(), 5, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, b.Override(5, "admin"), "midflight: b 5 is 5 or more")
+	wantError(t, b.Override(t.Context(), 5, "admin"), "midflight: b 5 is 5 or more")
 	if calls != 1 {
 		t.Errorf("the first check ran %d times, want once", calls)
 	}
@@ -291,15 +292,15 @@ func TestSetCheckSkipRandom(t *testing.T) {
 		switch k, value := rng.IntN(nvars), rng.IntN(8); rng.IntN(5) {
 		case 0:
 			desc = fmt.Sprintf("override v%d %d", k, value)
-			op = func(tw *twin) error { return tw.vars[k].Override(value, "admin") }
+			op = func(tw *twin) error { return tw.vars[k].Override(context.Background(), value, "admin") }
 		case 1:
 			desc = fmt.Sprintf("clear v%d", k)
-			op = func(tw *twin) error { return tw.vars[k].ClearOverride("admin") }
+			op = func(tw *twin) error { return tw.vars[k].ClearOverride(context.Background(), "admin") }
 		case 2:
 			k2, value2 := rng.IntN(nvars), rng.IntN(8)
 			desc = fmt.Sprintf("update v%d %d, v%d %d", k, value, k2, value2)
 			op = func(tw *twin) error {
-				return tw.s.Update("admin", func(tx *Tx) error {
+				return tw.s.Update(context.Background(), "admin", func(tx *Tx) error {
 					tx.Override(tw.vars[k], value)
 					if k2 != k {
 						tx.Override(tw.vars[k2], value2)

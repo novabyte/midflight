@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -40,21 +41,21 @@ func TestChecks(t *testing.T) {
 		err  error
 		want string
 	}{
-		{pos.Override(0, ""), "0s is not positive"},
-		{nonNeg.Override(-1, ""), "-1 is negative"},
-		{lo.Override(0.5, ""), "0.5 is less than 1"},
-		{hi.Override(11, ""), "11 is greater than 10"},
-		{name.Override("", ""), "name: must not be empty"},
-		{list.Override(nil, ""), "list: must not be empty"},
-		{ptr.Override(nil, ""), "ptr: must not be empty"},
-		{ptr.Override(new(""), ""), "ptr: must not be empty"},
-		{format.Override("xml", ""), "xml is not one of json, text"},
-		{window.Override(time.Millisecond, ""), "1ms is less than 1s"},
-		{url.Override("http://x", ""), "not https"},
+		{pos.Override(t.Context(), 0, ""), "0s is not positive"},
+		{nonNeg.Override(t.Context(), -1, ""), "-1 is negative"},
+		{lo.Override(t.Context(), 0.5, ""), "0.5 is less than 1"},
+		{hi.Override(t.Context(), 11, ""), "11 is greater than 10"},
+		{name.Override(t.Context(), "", ""), "name: must not be empty"},
+		{list.Override(t.Context(), nil, ""), "list: must not be empty"},
+		{ptr.Override(t.Context(), nil, ""), "ptr: must not be empty"},
+		{ptr.Override(t.Context(), new(""), ""), "ptr: must not be empty"},
+		{format.Override(t.Context(), "xml", ""), "xml is not one of json, text"},
+		{window.Override(t.Context(), time.Millisecond, ""), "1ms is less than 1s"},
+		{url.Override(t.Context(), "http://x", ""), "not https"},
 	} {
 		wantError(t, tt.err, tt.want)
 	}
-	for _, err := range []error{window.Override(0, ""), url.Override("", ""), nonNeg.Override(0, ""), format.Override("text", "")} {
+	for _, err := range []error{window.Override(t.Context(), 0, ""), url.Override(t.Context(), "", ""), nonNeg.Override(t.Context(), 0, ""), format.Override(t.Context(), "text", "")} {
 		if err != nil {
 			t.Error(err)
 		}
@@ -73,11 +74,11 @@ func TestOrZeroNotEmpty(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, ptr.Override(new(""), ""), "ptr: must not be empty")
-	wantError(t, list.Override([]string{}, ""), "list: must not be empty")
-	wantError(t, env.Override(KeyValues{}, ""), "env: must not be empty")
-	for _, err := range []error{ptr.Override(nil, ""), list.Override(nil, ""), env.Override(nil, ""),
-		ptr.Override(new("x"), ""), list.Override([]string{"x"}, ""), env.Override(KeyValues{"A": "1"}, "")} {
+	wantError(t, ptr.Override(t.Context(), new(""), ""), "ptr: must not be empty")
+	wantError(t, list.Override(t.Context(), []string{}, ""), "list: must not be empty")
+	wantError(t, env.Override(t.Context(), KeyValues{}, ""), "env: must not be empty")
+	for _, err := range []error{ptr.Override(t.Context(), nil, ""), list.Override(t.Context(), nil, ""), env.Override(t.Context(), nil, ""),
+		ptr.Override(t.Context(), new("x"), ""), list.Override(t.Context(), []string{"x"}, ""), env.Override(t.Context(), KeyValues{"A": "1"}, "")} {
 		if err != nil {
 			t.Error(err)
 		}
@@ -140,23 +141,23 @@ func TestChecksNumbers(t *testing.T) {
 		err  error
 		want string
 	}{
-		{i8.Override(-1, ""), "i8: -1 is not positive"},
-		{i8.Override(0, ""), "i8: 0 is not positive"},
-		{u16.Override(0, ""), "u16: 0 is not positive"},
-		{f32.Override(-0.5, ""), "f32: -0.5 is not positive"},
-		{f32.Override(float32(math.NaN()), ""), "f32: NaN is not positive"},
-		{f64.Override(-1e-9, ""), "f64: -1e-09 is negative"},
-		{f64.Override(math.NaN(), ""), "f64: NaN is negative"},
-		{lvl.Override(-3, ""), "level: -3 is negative"},
-		{d.Override(-time.Second, ""), "d: -1s is not positive"},
-		{idle.Override(-time.Second, ""), "idle: -1s is not positive"},
+		{i8.Override(t.Context(), -1, ""), "i8: -1 is not positive"},
+		{i8.Override(t.Context(), 0, ""), "i8: 0 is not positive"},
+		{u16.Override(t.Context(), 0, ""), "u16: 0 is not positive"},
+		{f32.Override(t.Context(), -0.5, ""), "f32: -0.5 is not positive"},
+		{f32.Override(t.Context(), float32(math.NaN()), ""), "f32: NaN is not positive"},
+		{f64.Override(t.Context(), -1e-9, ""), "f64: -1e-09 is negative"},
+		{f64.Override(t.Context(), math.NaN(), ""), "f64: NaN is negative"},
+		{lvl.Override(t.Context(), -3, ""), "level: -3 is negative"},
+		{d.Override(t.Context(), -time.Second, ""), "d: -1s is not positive"},
+		{idle.Override(t.Context(), -time.Second, ""), "idle: -1s is not positive"},
 	} {
 		wantError(t, tt.err, tt.want)
 	}
 	for _, err := range []error{
-		i8.Override(127, ""), u16.Override(65535, ""), u.Override(0, ""), u.Override(math.MaxUint, ""),
-		f32.Override(1e-30, ""), f64.Override(0, ""), lvl.Override(0, ""), d.Override(time.Nanosecond, ""),
-		idle.Override(0, ""),
+		i8.Override(t.Context(), 127, ""), u16.Override(t.Context(), 65535, ""), u.Override(t.Context(), 0, ""), u.Override(t.Context(), math.MaxUint, ""),
+		f32.Override(t.Context(), 1e-30, ""), f64.Override(t.Context(), 0, ""), lvl.Override(t.Context(), 0, ""), d.Override(t.Context(), time.Nanosecond, ""),
+		idle.Override(t.Context(), 0, ""),
 	} {
 		if err != nil {
 			t.Error(err)
@@ -213,8 +214,8 @@ func TestOptionsShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, err := range []error{
-		n.Override(2, ""), name.Override("y", ""), hosts.Override([]string{"b"}, ""), rate.Override(2.5, ""),
-		g.Var(&def.Size).Override(8, ""), g.Var(&def.Timeout).Override(time.Minute, ""),
+		n.Override(t.Context(), 2, ""), name.Override(t.Context(), "y", ""), hosts.Override(t.Context(), []string{"b"}, ""), rate.Override(t.Context(), 2.5, ""),
+		g.Var(&def.Size).Override(t.Context(), 8, ""), g.Var(&def.Timeout).Override(t.Context(), time.Minute, ""),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -223,9 +224,9 @@ func TestOptionsShared(t *testing.T) {
 	if got := g.Load(); n.Load() != 2 || name.Load() != "y" || hosts.Load()[0] != "b" || rate.Load() != 2.5 || got != (pool{8, time.Minute}) {
 		t.Errorf("got %v, %q, %q, %v, %+v", n.Load(), name.Load(), hosts.Load(), rate.Load(), got)
 	}
-	wantError(t, rate.Override(0, ""), "rate: 0 is not positive")
-	wantError(t, g.Var(&def.Size).Override(0, ""), "pool.size: 0 is not positive")
-	wantError(t, g.Var(&def.Timeout).Override(0, ""), "pool.timeout: 0s is not positive")
+	wantError(t, rate.Override(t.Context(), 0, ""), "rate: 0 is not positive")
+	wantError(t, g.Var(&def.Size).Override(t.Context(), 0, ""), "pool.size: 0 is not positive")
+	wantError(t, g.Var(&def.Timeout).Override(t.Context(), 0, ""), "pool.timeout: 0s is not positive")
 }
 
 // format is a named string type, for the messages of TestOptionPanics.
@@ -410,7 +411,9 @@ func TestCheckPanics(t *testing.T) {
 		origin   string // with $path for the path of the file
 		rejected []string
 	}{
-		{"Var.Override", func(_ *testing.T, _ *Set, a *Var[int], _ string) error { return a.Override(13, "admin") }, "admin", []string{"a/override/panic"}},
+		{"Var.Override", func(_ *testing.T, _ *Set, a *Var[int], _ string) error {
+			return a.Override(context.Background(), 13, "admin")
+		}, "admin", []string{"a/override/panic"}},
 		{"Tx.Patch", func(_ *testing.T, s *Set, _ *Var[int], _ string) error { return patch(s, "a", "13", "admin") }, "admin", []string{"a/override/panic"}},
 		{"Reload", func(t *testing.T, s *Set, _ *Var[int], path string) error {
 			replaceFile(t, path, "a: 13\n")

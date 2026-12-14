@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -115,11 +116,12 @@ func (f *blockingFile) Close() error {
 	return f.File.Close()
 }
 
-// TestCancelWaitForLock checks that Init and Reload stop waiting for another
-// update in progress when their context is cancelled. They return at once
-// an error that wraps context.Canceled and change nothing, while the update
-// they waited for still applies. A cancelled Init counts as failed: it
-// cannot be called again, and a Reload reads what it would have read.
+// TestCancelWaitForLock checks that Init and Reload, which read the files
+// before they take updateMu, stop waiting for another update in progress
+// when their context is cancelled. They return at once an error that wraps
+// context.Canceled, apply nothing and report the read as failed, while the
+// update they waited for still applies. A cancelled Init counts as failed:
+// it cannot be called again, and a Reload reads what it would have read.
 func TestCancelWaitForLock(t *testing.T) {
 	t.Parallel()
 	// A hold makes the check of a var, once armed (see arm), block the next
@@ -150,36 +152,45 @@ func TestCancelWaitForLock(t *testing.T) {
 		h.entered, h.release = make(chan struct{}), make(chan struct{})
 		return h.entered, h.release
 	}
+	cancelAfterRead := func(onRead *atomic.Pointer[context.CancelFunc]) Option {
+		return withAfterRead(func() {
+			if cancel := onRead.Load(); cancel != nil {
+				(*cancel)()
+			}
+		})
+	}
 
 	t.Run("Init", func(t *testing.T) {
 		t.Parallel()
 		var h hold
 		var r recorder
+		var onRead atomic.Pointer[context.CancelFunc]
 		s := New(WithFS(fstest.MapFS{"c.yaml": {Data: []byte("b: 2\n")}}), WithFiles("c.yaml"),
-			WithLogger(discard), WithMetricsHooks(r.metrics()))
+			WithLogger(discard), WithMetricsHooks(r.metrics()), cancelAfterRead(&onRead))
 		a := s.Define("a", 0, "", check(&h))
 		b := s.Define("b", 0, "")
 		entered, release := arm(&h)
 		updated := make(chan error, 1)
 		go func() { // Update runs the checks of its values with the lock held
-			updated <- s.Update("admin", func(tx *Tx) error { tx.Override(a, 1); return nil })
+			updated <- s.Update(context.Background(), "admin", func(tx *Tx) error { tx.Override(a, 1); return nil })
 		}()
 		<-entered
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() { time.Sleep(10 * time.Millisecond); cancel() }()
+		onRead.Store(&cancel)
 		err := returnsPromptly(t, "Init", func() error { return s.Init(ctx) })
-		wantCanceled(t, err, "midflight: Init stopped before reading the sources")
+		onRead.Store(nil)
+		wantCanceled(t, err, "midflight: Init stopped before applying the sources")
 		close(release)
 		if err := <-updated; err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, a, 0, SourceDefault)
 		wantValue(t, b, 0, SourceDefault)
-		if st := s.Status(); st.Loaded || st.Err != nil {
-			t.Errorf("Status after a cancelled wait: %+v, want nothing read", st)
+		if st := s.Status(); st.Loaded || !errors.Is(st.Err, context.Canceled) {
+			t.Errorf("Status after a cancelled wait: %+v, want the cancelled read", st)
 		}
-		if got := r.triggers(); len(got) > 0 {
-			t.Errorf("reads %q, want none", got)
+		if got, want := r.triggers(), []string{"init failed"}; !slices.Equal(got, want) {
+			t.Errorf("reads %q, want %q", got, want)
 		}
 		// As after a failed Init: a second call is an error, and Reload
 		// reads everything that Init reads, including the staged override.
@@ -195,8 +206,10 @@ func TestCancelWaitForLock(t *testing.T) {
 		t.Parallel()
 		var h hold
 		var r recorder
+		var onRead atomic.Pointer[context.CancelFunc]
 		fsys := &lockedFS{files: fstest.MapFS{"c.yaml": {Data: []byte("b: 2\n")}}}
-		s := New(WithFS(fsys), WithFiles("c.yaml"), WithLogger(discard), WithMetricsHooks(r.metrics()))
+		s := New(WithFS(fsys), WithFiles("c.yaml"), WithLogger(discard), WithMetricsHooks(r.metrics()),
+			cancelAfterRead(&onRead))
 		a := s.Define("a", 0, "", check(&h), Dynamic())
 		b := s.Define("b", 0, "", Dynamic())
 		if err := s.Init(t.Context()); err != nil {
@@ -206,25 +219,32 @@ func TestCancelWaitForLock(t *testing.T) {
 		entered, release := arm(&h)
 		updated := make(chan error, 1)
 		go func() {
-			updated <- s.Update("admin", func(tx *Tx) error { tx.Override(a, 1); return nil })
+			updated <- s.Update(context.Background(), "admin", func(tx *Tx) error { tx.Override(a, 1); return nil })
 		}()
 		<-entered
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() { time.Sleep(10 * time.Millisecond); cancel() }()
+		onRead.Store(&cancel)
 		err := returnsPromptly(t, "Reload", func() error { return s.Reload(ctx) })
-		wantCanceled(t, err, "midflight: Reload stopped before reading the sources")
+		onRead.Store(nil)
+		wantCanceled(t, err, "midflight: Reload stopped before applying the sources")
 		close(release)
 		if err := <-updated; err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, a, 1, SourceOverride)
-		wantValue(t, b, 2, SourceFile) // the new file is not read
-		if got, want := r.triggers(), []string{"init"}; !slices.Equal(got, want) {
+		wantValue(t, b, 2, SourceFile) // the new file is read, not applied
+		if got, want := r.triggers(), []string{"init", "reload failed"}; !slices.Equal(got, want) {
 			t.Errorf("reads %q, want %q", got, want)
 		}
-		if st := s.Status(); !st.OK() {
-			t.Errorf("Status after a cancelled wait: %+v", st)
+		if st := s.Status(); !errors.Is(st.Err, context.Canceled) {
+			t.Errorf("Status after a cancelled wait: %+v, want the cancelled read", st)
 		}
+		// The versions read were not recorded, so the next reload applies
+		// the new file.
+		if err := s.Reload(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		wantValue(t, b, 3, SourceFile)
 	})
 }
 
@@ -271,7 +291,7 @@ func TestCancelHungRead(t *testing.T) {
 				wantValue(t, b, 2, SourceFile)
 			}
 			// updateMu is free.
-			err = returnsPromptly(t, "Override", func() error { return c.Override(3, "admin") })
+			err = returnsPromptly(t, "Override", func() error { return c.Override(context.Background(), 3, "admin") })
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -103,9 +103,9 @@ A `Set` holds the settings of a program, and each setting is a `Var` of the type
 | File | `http: {rate_limit: 50}` | At startup, and on each reload |
 | Environment | `SHOP_HTTP_RATE_LIMIT=50` | Once, at startup |
 | Flag | `-http.rate_limit=50` | Once, at startup |
-| Override | `rate.Override(20, "admin")` | At runtime, until cleared |
+| Override | `rate.Override(ctx, 20, "admin")` | At runtime, until cleared |
 
-Each source takes precedence over the ones above it. Environment variables, flags and text overrides use YAML syntax, so `50` is a number, `30s` a duration and `[a, b]` a list, while a string setting takes the text exactly as given. The sources of a struct or a map merge: a local file can change one field and keep the others from a base file, an override of `{port: 6432}` changes only the port, and `null` removes an entry from a map.
+Each source takes precedence over the ones above it. Environment variables, flags and text overrides use YAML syntax, so `50` is a number, `30s` a duration and `[a, b]` a list, while a string setting takes the text exactly as given. A bool also takes Go's forms such as `1` and `0`, an environment variable or a text override may write a list as `a, b`, and a list flag may be repeated, one item each: `-tag a -tag b,c` gives two tags. The sources of a struct or a map merge: a local file can change one field and keep the others from a base file, an override of `{port: 6432}` changes only the port, and `null` removes an entry from a map. Anywhere else `null` sets nothing, so the source below applies: `http: {rate_limit: ~}` in a local file keeps the rate limit of the base file, and `SHOP_HTTP_RATE_LIMIT=null` is ignored like an empty variable. To set a zero value, write it, such as `0` or `[]`.
 
 ### Changing Settings at Runtime
 
@@ -122,7 +122,7 @@ Overrides change a value at runtime, with an origin that records who made the ch
 mux.HandleFunc("PUT /config/{key}", func(w http.ResponseWriter, r *http.Request) {
     value, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
     if err == nil {
-        err = cfg.Update("admin-api", func(tx *midflight.Tx) error {
+        err = cfg.Update(r.Context(), "admin-api", func(tx *midflight.Tx) error {
             tx.Patch(r.PathValue("key"), string(value))
             return nil
         })
@@ -135,12 +135,12 @@ mux.HandleFunc("PUT /config/{key}", func(w http.ResponseWriter, r *http.Request)
 })
 ```
 
-Clearing an override brings back the value from the sources below it. Overrides made at runtime are lost on restart.
+The handler can send the error to the client: the errors of secret settings, and of checks that read them with `In`, never show their values. A body of `null` clears the override, which brings back the value from the sources below it. Overrides made at runtime are lost on restart. An override never waits for a file: reloads read the files before they take the lock of the updates, so a stalled network mount cannot hang the endpoint, and the context bounds the wait for other updates.
 
 Settings that a check keeps equal, such as a database host and the name in its certificate, can't change one override at a time, since the check refuses the first one. `Update` makes and clears several overrides as one change, checked once, and applies all of them or none:
 
 ```go
-err := cfg.Update("admin-api", func(tx *midflight.Tx) error {
+err := cfg.Update(ctx, "admin-api", func(tx *midflight.Tx) error {
     tx.Override(dbHost, "db-2.internal")
     tx.Override(dbTLSName, "db-2.internal")
     return nil
@@ -157,7 +157,7 @@ cfg.OnOverride(ctx, func(origin string, ops []midflight.OverrideOp) {
 })
 
 // On another node, for the ops received from node id:
-err := cfg.Update("peer:"+id, func(tx *midflight.Tx) error {
+err := cfg.Update(ctx, "peer:"+id, func(tx *midflight.Tx) error {
     for _, op := range ops {
         tx.Apply(op)
     }
@@ -167,7 +167,7 @@ err := cfg.Update("peer:"+id, func(tx *midflight.Tx) error {
 
 ### Validation
 
-Each setting can have checks. Settings that depend on each other are best kept in one config struct and validated by a method of the struct, which `Group.Check` calls with the values of each update (see [Config Structs](#config-structs)). For settings that aren't in one struct, a check of the `Set` reads each value from the `Snapshot` of the update with `In`:
+Each setting can have checks. Settings that depend on each other are best kept in one config struct and validated by a method of the struct, which `Group.Check` calls with the values of each update (see [Config Structs](#config-structs)); in a large tree, check each section with the `Group` of that section. For settings that aren't in one struct or section, a check of the `Set` reads each value from the `Snapshot` of the update with `In`:
 
 ```go
 baseDelay := cfg.Define("retry.base_delay", 100*time.Millisecond, "first retry delay", midflight.Positive(), midflight.Dynamic())
@@ -180,9 +180,9 @@ cfg.Check(func(s *midflight.Snapshot) error {
 })
 ```
 
-A check of the `Set` must read with `In(s)`, never `Load`, which returns the running values instead of those of the update. Midflight reports that mistake only when the call runs at startup; a method of a config struct gets the values and can't make it. An update runs only the checks that read a value it changes, so checks must be deterministic and read values only with `In`.
+A check of the `Set` must read with `In(s)`, never `Load`, which returns the running values instead of those of the update. A check that calls `Load` on a setting of its `Set` fails the update, at startup and on every later run, with an error that names the setting and never shows its value; a method of a config struct gets the values and can't make that mistake. An update runs only the checks that read a value it changes, so checks must be deterministic and read values only with `In`.
 
-If an update fails a check it changes nothing, and the error says where the bad value came from:
+If an update fails a check it changes nothing, and the error says where the bad value came from. The error of a check of the `Set` has no name of its own, so its message says what it checks; the errors of `Group.Check` start with the key of the group or section:
 
 ```
 midflight: retry.base_delay exceeds retry.max_delay (read retry.base_delay from file "shop.yaml:5:15")
@@ -212,19 +212,24 @@ Observers run on a goroutine of the `Set`, in the order the updates happened, ne
 
 ### Config Structs
 
-A package can take its settings as a plain struct, and the program binds it to the `Set`. Each field with a `usage` tag becomes a setting, with its own key, environment variable and flag:
+A package can take its settings as a plain struct, and the program binds it to the `Set`. Each field with a `usage` tag becomes a setting, with its own key, environment variable and flag. A field whose type is a struct, or a pointer to one, is a section: its fields are settings too, under its key, however deep the tree:
 
 ```go
 // In package search, which doesn't import Midflight:
 type Config struct {
-    Endpoint       string        `usage:"search cluster URL"`
-    ConnectTimeout time.Duration `usage:"connection timeout"`
-    Timeout        time.Duration `usage:"query timeout"`
+    Endpoint string        `usage:"search cluster URL"`
+    Timeout  time.Duration `usage:"query timeout"`
+    Retry    *RetryConfig  `usage:"Retries of failed queries."`
+}
+
+type RetryConfig struct {
+    Attempts int           `usage:"most attempts per query"`
+    Backoff  time.Duration `usage:"delay before the first retry"`
 }
 
 func (c Config) Validate() error {
-    if c.ConnectTimeout > c.Timeout {
-        return errors.New("connect_timeout exceeds timeout")
+    if c.Retry.Backoff > c.Timeout {
+        return errors.New("retry.backoff exceeds timeout")
     }
     return nil
 }
@@ -235,27 +240,31 @@ func New(cfg func() Config) *Client {
 }
 
 // In the program:
-def := search.Config{Endpoint: "http://localhost:9200", ConnectTimeout: time.Second, Timeout: 2 * time.Second}
+def := search.Config{Endpoint: "http://localhost:9200", Timeout: 2 * time.Second,
+    Retry: &search.RetryConfig{Attempts: 3, Backoff: 100 * time.Millisecond}}
 searchCfg := cfg.Bind("search", &def,
     midflight.Field(&def.Timeout, "", midflight.Positive(), midflight.Dynamic()),
+    midflight.Field(&def.Retry.Attempts, "", midflight.Between(1, 10)),
 )
 searchCfg.Check(search.Config.Validate)
 client := search.New(searchCfg.Load)
 ```
 
-This defines `search.endpoint`, `search.connect_timeout` and `search.timeout`. `Bind` panics if an exported field is neither a setting nor explicitly skipped, so a field added to the struct later can't be left out of the config by mistake.
+This defines `search.endpoint`, `search.timeout`, `search.retry.attempts` and `search.retry.backoff`, with flags such as `-search.retry.attempts` and environment variables such as `SHOP_SEARCH_RETRY_ATTEMPTS`. `Field` gives options to a field at any depth, and the `usage` tag of a section is its heading in the help. `Bind` panics if an exported field is neither a setting, a section nor explicitly skipped, so a field added to the struct later can't be left out of the config by mistake.
 
-`Group.Check` calls `Validate` with the struct of each update, so the package checks its own rules without importing Midflight. The client gets the function `searchCfg.Load`, not its result, and calls it on each query: a struct passed once is a copy that never sees a later change.
+`Group.Check` calls `Validate` with the struct of each update, so the package checks its own rules without importing Midflight. The client gets the function `searchCfg.Load`, not its result, and calls it on each query: a struct passed once is a copy that never sees a later change. Each call returns a new struct with new sections, which the caller may change.
+
+To read one field, `searchCfg.Ref(&def.Retry.Backoff)` returns a typed handle with `Load`, `In`, `Key` and `Info`, also for the fields bound from their tags. `searchCfg.Section(def.Retry)` returns the `Group` of one section, which reads, observes and checks that section alone: its `Check` gets a `RetryConfig`, and its errors start with `search.retry:` and aren't redacted for a secret field of another section. A program that binds its whole config with one `Bind` checks each section that way, and the rules that span sections with a check of the `Set` that reads the fields it compares with `In`, so that its error names only them.
 
 ### Operations
 
 * **Health checks** - `Status` reports whether the config loaded, whether the last reload failed and since when, and which settings are waiting for a restart.
 * **Metrics** - `WithMetricsHooks` reports reads, changes, rejected updates and recovered panics through plain functions, so any metrics library can count them.
-* **Logs** - With `WithLogger`, a `Set` logs what it loaded, each change with its source, and each problem. Without a logger, it sends its warnings and errors to `slog.Default()`, and `WithLogger(slog.New(slog.DiscardHandler))` silences it.
+* **Logs** - With `WithLogger`, a `Set` logs what it loaded, each change with its source, and each problem. Without a logger, it sends its warnings and errors to `slog.Default()`, and `WithLogger(slog.New(slog.DiscardHandler))` silences it. A program that builds its logger from its config swaps it in with `SetLogger` after `Init`, even while changes are being delivered.
 * **Secrets** - A setting marked `Secret` is redacted in logs, errors, help text and flags, and `EnvFile` reads it from a file such as a Docker or Kubernetes secret.
 * **Redacted values** - A field of type `Redacted[T]` is a secret setting that also prints, logs and encodes to JSON as `[redacted]`, so a program can log its whole config struct; `Reveal` returns the value.
 * **Typos and renames** - A file key that no setting reads is a warning at startup, so an older binary still starts on config written for a newer one. On reload, a new unknown key is an error: the program keeps its last good values, while the unknown keys it already had don't block updates. `WithUnknownKeys(RejectUnknownKeys)` makes them errors at startup too, and `WithUnknownKeys(WarnUnknownKeys)` keeps them warnings on reload. Environment variables with your prefix that no setting reads are reported, and `Alias` keeps an old key working after a rename.
-* **Help** - `PrintDefaults` writes the help of the flags that aren't settings, such as `-config`, then of every setting, grouped by key, with its type, environment variable and default:
+* **Help** - `PrintDefaults` writes the help of the flags that aren't settings, such as `-config`, then of every setting, grouped by section, with its type, environment variable and default:
 
   ```
     -config file

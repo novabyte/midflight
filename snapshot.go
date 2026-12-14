@@ -4,9 +4,11 @@
 package midflight
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"slices"
@@ -106,13 +108,25 @@ func (s *Snapshot) with(all []resolvedUpdate) *Snapshot {
 }
 
 // checkReads records the vars that a Set check reads: through In on its
-// snapshot and, during the checks of the first successful read of the
-// sources (see Set.checking), with Var.Load or Group.Load.
+// snapshot and, while it runs (see Set.checking), with Var.Load or
+// Group.Load. The calls of Load are first kept in maybe, as only the
+// goroutine of the check can tell which of them it made (see
+// keepOwnLoads).
 type checkReads struct {
 	mu     sync.Mutex
-	secret *base    // the first secret var read
-	in     []int    // indexes of the vars read through In, in order, once each
-	loads  []string // the vars and groups read with Load by the check, in order, once each
+	secret *base       // the first secret var read
+	in     []int       // indexes of the vars read through In, in order, once each
+	loads  []string    // the vars and groups read with Load by the check, in order, once each
+	maybe  []checkLoad // the calls of Load that the check may have made (see load)
+}
+
+// A checkLoad is a call of Load on the var or group name, whose first
+// secret var is secret (or nil), by the goroutine goid (see goroutineID),
+// made while a Set check runs.
+type checkLoad struct {
+	name   string
+	secret *base
+	goid   uint64
 }
 
 // add records that the check read the var b through In.
@@ -127,24 +141,56 @@ func (r *checkReads) add(b *base) {
 	}
 }
 
-// load records a call of Load on the var or group name, whose first
-// secret var is secret (or nil), during the checks of the first
-// successful read of the sources. The call counts only if the calling
-// goroutine runs the check, as inCheck finds on its stack. load reports
-// whether it counted.
+// load records, while the check of r runs, a call of Load on the var or
+// group name, whose first secret var is secret (or nil), if the calling
+// goroutine runs a Set check, as inCheck finds on its stack. That check
+// may be one of another Set, running at the same time on another
+// goroutine, as the stack cannot tell Sets apart, so load keeps the call
+// in r.maybe with the ID of the goroutine, which keepOwnLoads compares
+// with its own. The reads of a goroutine that runs no check are plain
+// reads. load reports whether the calling goroutine runs a check.
 func (r *checkReads) load(name string, secret *base) bool {
 	if !inCheck() {
 		return false
 	}
+	l := checkLoad{name: name, secret: secret, goid: goroutineID()}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if secret != nil && r.secret == nil {
-		r.secret = secret
-	}
-	if !slices.Contains(r.loads, name) {
-		r.loads = append(r.loads, name)
-	}
+	r.maybe = append(r.maybe, l)
 	return true
+}
+
+// keepOwnLoads records as loads of the check of r the calls of Load in
+// r.maybe that the calling goroutine made, and drops the others. It is
+// called by the goroutine that ran the check, once the check has
+// returned, so the calls of the check itself are all in r.maybe. If the
+// ID of a goroutine cannot be read (see goroutineID), every call is
+// kept, as inCheck found a check on its stack. It takes the stack trace
+// of the calling goroutine only if a call was kept in r.maybe, so a check
+// that calls no Load, and the reads of goroutines that run no check, cost
+// nothing here.
+func (r *checkReads) keepOwnLoads() {
+	r.mu.Lock()
+	maybe := r.maybe
+	r.maybe = nil
+	r.mu.Unlock()
+	if len(maybe) == 0 {
+		return
+	}
+	self := goroutineID()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, l := range maybe {
+		if l.goid != self {
+			continue
+		}
+		if l.secret != nil && r.secret == nil {
+			r.secret = l.secret
+		}
+		if !slices.Contains(r.loads, l.name) {
+			r.loads = append(r.loads, l.name)
+		}
+	}
 }
 
 // result returns the first secret var read, the vars read through In,
@@ -155,6 +201,49 @@ func (r *checkReads) result() (*base, []int, []string) {
 	return r.secret, slices.Clone(r.in), slices.Clone(r.loads)
 }
 
+// goroutineID returns the ID of the calling goroutine, or 0 if it cannot
+// be read. Go has no API for it, and this package uses no linkname, so
+// it reads the number that starts the stack trace of the goroutine
+// ("goroutine 7 [running]:", or "goroutine 7 gp=..." with
+// GOTRACEBACK=system), a stable format that other code, such as
+// curGoroutineID in golang.org/x/net/http2, reads too. The stack alone
+// (see inCheck) cannot tell the checks of two Sets apart, and the ID
+// does: a check of Set A that loads a var of Set B while B runs its own
+// check on another goroutine must not fail B's update (see
+// checkReads.keepOwnLoads). The stack trace costs about half a
+// microsecond per frame, so it is taken only for a Load made by a
+// goroutine that runs a check while a check of the Set of the var runs,
+// and then once by the goroutine of that check, when it returns.
+// TestGoroutineID checks the format.
+func goroutineID() uint64 {
+	buf := stackHeads.Get().(*[64]byte)
+	defer stackHeads.Put(buf)
+	b := buf[:runtime.Stack(buf[:], false)]
+	b, ok := bytes.CutPrefix(b, []byte("goroutine "))
+	if !ok {
+		return 0
+	}
+	var id uint64
+	for i, c := range b {
+		if c < '0' || c > '9' {
+			if i == 0 || c != ' ' {
+				return 0
+			}
+			return id
+		}
+		if id > (math.MaxUint64-9)/10 {
+			return 0
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return 0
+}
+
+// stackHeads holds the buffers that goroutineID reads the start of a stack
+// trace into, as the buffer given to runtime.Stack escapes: a local one
+// would be allocated on each call.
+var stackHeads = sync.Pool{New: func() any { return new([64]byte) }}
+
 // runChecksName is the runtime name of Set.runChecks, which inCheck
 // matches on the stack. Inlining is harmless, as runtime.CallersFrames
 // reports inlined calls under their own names. Renaming runChecks
@@ -164,9 +253,10 @@ func (r *checkReads) result() (*base, []int, []string) {
 var runChecksName = reflect.TypeFor[Set]().PkgPath() + ".(*Set).runChecks"
 
 // inCheck reports whether the calling goroutine runs a check of a Set,
-// that is whether runChecks is anywhere on its stack (see onStack). It is
-// slow, so it is called only during the checks of the first successful
-// read of the sources (when Set.checking is set).
+// that is whether runChecks is anywhere on its stack (see onStack). It
+// cannot tell Sets apart (see goroutineID). It is slow, so it is called
+// only while a check of the Set of the var read runs (when Set.checking
+// is set).
 func inCheck() bool {
 	found := false
 	onStack(func(f runtime.Frame) bool {
@@ -197,12 +287,13 @@ func (s *Set) addState(e entry) {
 	s.snap.Store(&Snapshot{set: s, entries: s.entries, chunks: chunks, early: true}) // the states of Define are early
 }
 
-// inStartupCheck reports whether the calling goroutine runs a check of s
-// during the checks of the first successful read of the sources (see
-// Set.checking, inCheck). Such a check reads the running values on
-// purpose, so its reads are not reads before Init (see Var.readEarly).
-// It costs one atomic load when those checks do not run.
-func (s *Set) inStartupCheck() bool {
+// runsCheck reports whether a check of s runs and the calling goroutine
+// runs a Set check (see Set.checking, inCheck): that of s or, rarely, one
+// of another Set that runs at the same time. A check that runs during the
+// first successful read of the sources reads the running values on
+// purpose, so its reads are not reads before Init (see Var.readEarly). It
+// costs one atomic load when no check of s runs.
+func (s *Set) runsCheck() bool {
 	return s.checking.Load() != nil && inCheck()
 }
 
@@ -243,7 +334,7 @@ func (v *Var[T]) In(s *Snapshot) T {
 	st := s.state(v.index).(*state[T])
 	if s.reads != nil {
 		s.reads.add(&v.base)
-	} else if st.early && !v.readEarly.Load() && v.loadState().early && !v.set.inStartupCheck() {
+	} else if st.early && !v.readEarly.Load() && v.loadState().early && !v.set.runsCheck() {
 		v.readEarly.Store(true) // read before the sources (see readEarly); loaded first so readers do not write a shared line
 	}
 	return v.copy(st.value)
@@ -345,7 +436,10 @@ func (c *setCheck) record(snap *Snapshot, passed bool, read []int) {
 //		return nil
 //	})
 //
-// For the fields of one config struct, use [Group.Check] instead.
+// For the fields of one config struct, or of one of its sections, use
+// [Group.Check] instead, on the group of the section (see
+// [Group.Section]). Set.Check is for rules that span sections or groups:
+// read their fields with [Ref.In].
 //
 // The Set checks run on [Set.Init] and on every later update, after the
 // var checks, in the order they were added, before the update changes
@@ -362,22 +456,28 @@ func (c *setCheck) record(snap *Snapshot, passed bool, read []int) {
 // failed, runs on every update. Every check runs on the first successful
 // read of the sources and on the values of a restart.
 //
-// fn must not call Var.Load or [Group.Load], which return the running
-// values: during the first successful read of the sources, such a call
-// fails that read. To compare with the running values, read them from
-// Set.Snapshot and read the same vars with In too. fn runs while its
+// fn must not call Var.Load or [Group.Load] on the vars of s, which
+// return the running values: such a call fails the update, at Init and at
+// every later run, with an error that names what fn loaded, never its
+// value. To compare with the running values, read them from Set.Snapshot
+// and read the same vars with In too. The vars of another Set are not
+// part of the update, so fn may read them with Load. fn runs while its
 // update holds the lock of the updates, so an update that fn makes fails
 // with [ErrReentrant].
 //
-// The update fails with the errors of all the checks that failed. Each
-// names the vars that the check read with In from a source other than
-// their default, with their origins ("server.timeout from file
-// "config.yaml:3:12""), and starts with "after a restart: " for the
-// values of a restart. A panic gives a [*PanicError]. The error of a
+// The update fails with the errors of all the checks that failed. The
+// error of fn follows "midflight: " with no name, as fn may read any var,
+// so its message must say what it checks; the errors of Group.Check start
+// with the key of the group. Each error names the vars that the check
+// read with In from a source other than their default, with their origins
+// ("server.timeout from file "config.yaml:3:12""), and starts with "after
+// a restart: " for the values of a restart. A panic gives a
+// [*PanicError]. The error of a
 // check that read a secret var with In, or was given the value of a
-// Group with a secret field, is replaced. A secret read any other way,
-// such as through Set.Snapshot, does not change the error, which then
-// must not show it.
+// Group with a secret field, is replaced. So is the error of a check that
+// called Load on a var of s, by the error of that call. A secret read any
+// other way, such as through Set.Snapshot or from another Set, does not
+// change the error, which then must not show it.
 //
 // Check panics if Init has been called or if fn is nil.
 func (s *Set) Check(fn func(*Snapshot) error) {
@@ -409,8 +509,9 @@ func (s *Set) addCheck(method string, c setCheck) {
 // that a restart would give (see Var.sourcesState), if it may differ from
 // the running one (see restartDiffers). An override or a clear cannot
 // change that state, so it is checked on the running state only. If
-// startup, the update is the first successful read of the sources, and
-// checks that call Var.Load or Group.Load fail (see runChecks).
+// startup, the update is the first successful read of the sources, which
+// runs every check. A check that calls Var.Load or Group.Load on a var of
+// s fails, in every run (see runChecks).
 //
 // s.updateMu must be held, so that no other update is applied before this
 // one, and s.mu not.
@@ -443,9 +544,12 @@ func (s *Set) checkUpdate(next *Snapshot, all []resolvedUpdate, sources, startup
 //     no run is recorded.
 //   - Otherwise each check records its run (see setCheck.record) and,
 //     unless startup, is skipped when setCheck.skip allows.
-//   - If startup, s.checking is set while each check runs, so that a
-//     check that calls Var.Load or Group.Load fails with an error that
-//     names what it loaded.
+//   - s.checking is set while each check runs, so that a check that calls
+//     Var.Load or Group.Load on a var of s fails with an error that names
+//     what it loaded, never a value. Once the check returns, its calls are
+//     told from those of the checks of other Sets that ran at the same
+//     time by the ID of the calling goroutine (see
+//     checkReads.keepOwnLoads).
 //
 // inCheck finds the checks by the name of runChecks on the stack (see
 // runChecksName). s.updateMu must be held.
@@ -461,12 +565,11 @@ func (s *Set) runChecks(checks []*setCheck, snap *Snapshot, restart, startup boo
 		view := &Snapshot{set: s, entries: snap.entries, chunks: snap.chunks, reads: reads}
 		var err error
 		p := catch(PanicSetCheck, func() {
-			if startup {
-				s.checking.Store(reads)
-				defer s.checking.Store(nil)
-			}
+			s.checking.Store(reads)
+			defer s.checking.Store(nil)
 			err = c.fn(view)
 		})
+		reads.keepOwnLoads()
 		secret, in, loads := reads.result()
 		passed := p == nil && len(loads) == 0 && err == nil
 		if !restart {

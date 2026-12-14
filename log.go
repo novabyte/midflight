@@ -81,16 +81,33 @@ func (h defaultHandler) WithGroup(name string) slog.Handler {
 	return defaultHandler{dest: h.handler().WithGroup(name)}
 }
 
-// logger returns the logger of s: the one given to WithLogger or, if none
-// was or it was nil, defaultLogger. In tests, the logDest hook replaces
-// slog.Default as its destination (see testHooks). Its result must not be
-// called with s.mu held, as the logger is user code.
+// SetLogger makes l the logger of s, in place of the one given to
+// [WithLogger] or to an earlier SetLogger, for a program that builds its
+// logger from its configuration, after Init. A nil l gives s the logger of
+// a Set without WithLogger: its Warn and Error records go to
+// [slog.Default] (see "Status, metrics and logs" in the package docs).
+//
+// SetLogger may be called at any time, also while updates are applied or
+// delivered, by an observer or by code that an update runs. It takes no
+// lock and does not wait. Each record goes to the logger of s at the time
+// it is written: a record written after SetLogger returns goes to l, also
+// the record of a change applied before but delivered after. A record
+// being written while SetLogger runs may go to either logger.
+func (s *Set) SetLogger(l *slog.Logger) { s.log.Store(l) }
+
+// logger returns the logger of s: the one given to SetLogger or, before
+// SetLogger, to WithLogger, or else, if none or nil, defaultLogger. In
+// tests, the logDest hook replaces slog.Default as its destination (see
+// testHooks). It takes no lock, so that it can be called while any lock
+// of s is held; a function that writes several records calls it for each,
+// so that they follow SetLogger. Its result must not be called with s.mu
+// held, as the logger is user code.
 func (s *Set) logger() *slog.Logger {
-	switch {
-	case s.log != nil:
-		return s.log
-	case s.hooks != nil && s.hooks.logDest != nil:
-		return slog.New(defaultHandler{dest: s.hooks.logDest})
+	if l := s.log.Load(); l != nil {
+		return l
+	}
+	if s.hooks != nil && s.hooks.logDefault != nil {
+		return s.hooks.logDefault
 	}
 	return defaultLogger
 }

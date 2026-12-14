@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,7 +59,7 @@ type Var[T any] struct {
 	// readEarly records that the program read the early state of the var
 	// (see state.early). Load, In and the reads of a Group set it (see
 	// loadSlow, Group.readBefore), but not the reads of a Set check (see
-	// Set.inStartupCheck) nor the first call of a Set.Observe observer of
+	// Set.runsCheck) nor the first call of a Set.Observe observer of
 	// the var, which the first successful read calls again (see
 	// Set.keepUnread). That read reports the var if it changes its value
 	// (see settle); nothing reads readEarly afterwards. It sits just
@@ -71,8 +70,11 @@ type Var[T any] struct {
 	// field bound from its usage tag alone, as no type parameter can name
 	// a type found by reflection. It is nil for every other var. The
 	// parts of a Var that depend on the value type read it (see
-	// newTyped). It must stay the last field, so that the fields used on
-	// the read path keep their offsets.
+	// newTyped), and clone copies the typ that a value holds, or is nil
+	// if typ needs no copy (see typedClone), so that Load and Ref.Load
+	// return such values without allocating. It must stay the last
+	// field, so that the fields used on the read path keep their
+	// offsets.
 	typ reflect.Type
 }
 
@@ -89,10 +91,11 @@ type base struct {
 	mustSet bool // a source other than the default must set it (see Required)
 	envFile bool // env names a file that holds the value with the suffix _FILE (see EnvFile)
 	isText  bool // read from text as is (see isText)
-	commas  bool // a list of simple values, which text may give as a,b (see Var.parseList)
+	commas  bool // a list of simple values, which text other than a flag may give as a,b (see Var.parseList)
 	repeat  bool // a list, whose flag may be repeated to add items (see repeats)
 	merge   bool // each source builds on the value of the one below (see merges)
 	pairs   bool // a KeyValues, read from text as one pair or a YAML list (see Var.readPairs)
+	boolean bool // a bool, whose text also takes the forms of strconv.ParseBool (see boolText)
 
 	// overrideChanged records that the override layer has changed since
 	// the first successful read, so a restart gives the var
@@ -143,10 +146,10 @@ func (ls *sourceLayers[T]) top() (Source, *layer[T]) {
 //     which only a restart applies.
 //   - cleared is the origin given to ClearOverride when the state comes
 //     from clearing an override, for the logs.
-//   - direct tells Var.Load to return value as it is: the value needs no
-//     copy, and the state was stored by or after the first successful
-//     read, so no Set check can be running for that read (see
-//     Var.settle).
+//   - direct tells Var.Load to return value as it is, unless a Set check
+//     runs: the value needs no copy, and the state was stored by or after
+//     the first successful read, so its reads are not reads before Init
+//     (see Var.settle).
 //   - early marks the state that Set.Define stores, holding the default,
 //     until the first successful read replaces it (see Var.settle). It
 //     is never direct, so the reads that get it are recorded (see
@@ -343,8 +346,9 @@ var (
 // the values it read are valid (an error in a file may hide a value).
 //
 // Required is about the source, not the value. A source that gives the
-// zero value, such as an explicit null in a file, sets the var; an empty
-// environment variable, or a key with no value, sets nothing. Add
+// zero value, such as 0 or "" in a file, sets the var; a null, an empty
+// environment variable or a key with no value sets nothing (see "Sources
+// and precedence" in the package docs). Add
 // [NotEmpty] to refuse empty values too, or wrap the checks of the var in
 // [OrZero] to let a source turn the setting off with the zero value. The
 // default is never the value after Init, so the checks of the var do not
@@ -369,7 +373,7 @@ var ErrRequired = errors.New("required")
 // var, from any source, before it is applied. A value for which fn
 // returns an error or panics (see [PanicError]) is rejected, and the var
 // keeps its value. Checks run in order. See "Checks" in the package docs
-// for when they run and why one that changes values gets
+// for when they run, and when one that changes values or reloads gets
 // [ErrReentrant]. To check values that depend on each other, see
 // [Set.Check].
 //
@@ -453,13 +457,14 @@ func Alias(key string) VarOption {
 //	password := cfg.Define("db.password", "", "database password", midflight.Secret(), midflight.EnvFile())
 //	// MYAPP_DB_PASSWORD_FILE=/run/secrets/db_password
 //
-// The file is read like the files of the Set: it must be a regular file
-// within the size limit (see [WithMaxFileSize]), in the file system of
-// [WithFS] if given. Like the environment, it is read once, by Init, so a
-// value that must change at runtime, such as a rotated credential,
-// belongs in a watched YAML file instead (see [Watch]). An empty file is
-// ignored, like an empty variable. NAME_FILE is never listed as an
-// unknown environment variable (see [Status].UnknownEnv).
+// The file must be a regular file, not a pipe, within the size limit
+// (see [WithMaxFileSize]), in the file system of [WithFS] if given. Like
+// the environment, it is read once, by Init, so a value that must change
+// at runtime, such as a rotated credential, belongs in a watched YAML file
+// instead (see [Watch]). An empty file is ignored, like an empty variable,
+// and so is one that holds null, unless the var takes text as it is (see
+// "Sources and precedence" in the package docs). NAME_FILE is never listed
+// as an unknown environment variable (see [Status].UnknownEnv).
 //
 // Init fails with an [*Error] whose Source is [SourceEnv] and Origin is
 // "$NAME_FILE" if NAME and NAME_FILE are both set, if the file cannot be
@@ -479,23 +484,25 @@ func (v *Var[T]) Key() string { return v.key }
 // program follows the changes of a Dynamic var. A value holding slices,
 // maps or pointers is copied (see "Reading values" in the package docs).
 //
-// A Set check must read with [Var.In], not Load; at startup, a call of
-// Load from a check makes Init fail (see "Checks" in the package docs).
-// Before [Set.Init], Load returns the default (see "Before Init" in the
-// package docs); only [Set.Status] reports a missing Init.
+// A Set check must read with [Var.In], not Load: a call of Load from a
+// check of the Set of the var makes the update fail (see "Checks" in the
+// package docs). Before [Set.Init], Load returns the default (see "Before
+// Init" in the package docs); only [Set.Status] reports a missing Init.
 func (v *Var[T]) Load() T {
-	if st := v.cur.Load(); st.direct {
+	if st := v.cur.Load(); st.direct && v.set.checking.Load() == nil {
 		return st.value
 	}
 	return v.loadSlow()
 }
 
-// loadSlow is Load off the fast path: for a value that needs a copy, or
-// before the first successful read, whose Set checks may call Load. Such
-// a call is recorded, for runChecks to fail the check. Any other call
-// that gets the early state of v is recorded for the warning of that
-// read (see readEarly), with one atomic store the first time. Once the
-// sources are read, this costs one test of the state loaded.
+// loadSlow is Load off the fast path: for a value that needs a copy,
+// before the first successful read, or while a Set check of the Set of v
+// runs. A call made by a goroutine that runs a check is recorded, for
+// runChecks to fail the check if the call is its own (see
+// checkReads.load). Any other call that gets the early state of v is
+// recorded for the warning of the first successful read (see readEarly),
+// with one atomic store the first time. Once the sources are read, and
+// when no check runs, this costs one test of the state loaded.
 func (v *Var[T]) loadSlow() T {
 	st := v.loadState()
 	if r := v.set.checking.Load(); r != nil {
@@ -595,6 +602,11 @@ func (v *Var[T]) GoString() string {
 // value changes only the source and origin and calls no observer, but is
 // still reported to Set.OnOverride.
 //
+// ctx bounds the wait for the lock of the updates of the Set, which
+// another update may hold while it runs its checks. A reload does not
+// hold it while it reads the files, so a hung file read never delays an
+// override.
+//
 // Before [Set.Init], Override checks value and stages it for Init (see
 // "Before Init" in the package docs).
 //
@@ -605,10 +617,15 @@ func (v *Var[T]) GoString() string {
 //   - value fails a check of the var or, after Init, of the Set;
 //   - a check or a [WithEqual] or [WithClone] function panics (see
 //     [PanicError]);
+//   - ctx is done before the lock is taken (the error wraps ctx.Err());
 //   - it is called by code that an update runs (see [ErrReentrant]).
 //
 // To change vars that a Set check ties together, use [Set.Update].
-func (v *Var[T]) Override(value T, origin string) error {
+// Override panics if ctx is nil.
+func (v *Var[T]) Override(ctx context.Context, value T, origin string) error {
+	if ctx == nil {
+		panic("midflight: Override called with a nil Context")
+	}
 	if refused, err := v.set.refused(v, SourceOverride, staged{ok: true, origin: origin}); refused {
 		return err
 	}
@@ -621,7 +638,7 @@ func (v *Var[T]) Override(value T, origin string) error {
 		v.set.metricRejected(v.key, SourceOverride, rejectReason(err), e)
 		return e
 	}
-	return v.set.set(v, SourceOverride, staged{ok: true, value: value, origin: origin})
+	return v.set.set(ctx, v, SourceOverride, staged{ok: true, value: value, origin: origin})
 }
 
 // ClearOverride removes the override of the var, if any, so that its
@@ -629,7 +646,8 @@ func (v *Var[T]) Override(value T, origin string) error {
 // records who cleared it, as for [Var.Override]; the logs and
 // [Set.OnOverride] show it. Without an override, ClearOverride does
 // nothing and returns nil. Like Override, it returns once the change is
-// applied, and before [Set.Init] it only changes what Init will apply.
+// applied, ctx bounds the wait for the lock of the updates, and before
+// [Set.Init] it only changes what Init will apply.
 //
 // ClearOverride returns an error and changes nothing if:
 //
@@ -638,12 +656,17 @@ func (v *Var[T]) Override(value T, origin string) error {
 //   - the var is [Required] and no other source sets it;
 //   - the revealed value fails a check of the Set, or a check or a
 //     [WithEqual] function panics (see [PanicError]);
+//   - ctx is done before the lock is taken (the error wraps ctx.Err());
 //   - it is called by code that an update runs (see [ErrReentrant]).
 //
 // Overrides that a Set check ties together, or that together make every
-// reload fail, are cleared together with [Set.Update].
-func (v *Var[T]) ClearOverride(origin string) error {
-	return v.set.set(v, SourceOverride, staged{origin: origin})
+// reload fail, are cleared together with [Set.Update]. ClearOverride
+// panics if ctx is nil.
+func (v *Var[T]) ClearOverride(ctx context.Context, origin string) error {
+	if ctx == nil {
+		panic("midflight: ClearOverride called with a nil Context")
+	}
+	return v.set.set(ctx, v, SourceOverride, staged{origin: origin})
 }
 
 // Observe calls fn with the current value of the var before it returns,
@@ -932,7 +955,7 @@ func (v *Var[T]) readOverride(st staged, whole, read bool) (any, error) {
 	case read && v.merge:
 		return v.parseOnto(st.texts, v.below(SourceOverride))
 	}
-	return v.parseGiven(st.texts)
+	return v.parseGiven(st.texts, false)
 }
 
 // parseOnto reads a value of the var from texts onto below, the value of
@@ -940,7 +963,7 @@ func (v *Var[T]) readOverride(st staged, whole, read bool) (any, error) {
 // gives one text, except a repeated flag, which gives one per occurrence
 // (see unmarshal).
 func (v *Var[T]) parseOnto(texts []string, below staged) (any, error) {
-	value, err := v.unmarshal(texts, below)
+	value, err := v.unmarshal(texts, below, false)
 	if err != nil {
 		return nil, err
 	}
@@ -951,16 +974,20 @@ func (v *Var[T]) parseOnto(texts []string, below staged) (any, error) {
 }
 
 // unmarshal reads a value of the var from texts onto below, as parseOnto
-// does, without checking it. Only a repeated flag gives more than one
-// text (see repeats): the items of each later list are appended, and the
-// pairs of each later KeyValues text are added (see Var.readPairs).
-func (v *Var[T]) unmarshal(texts []string, below staged) (T, error) {
+// does, without checking it. flag tells that texts are the occurrences of
+// the flag, which only a list of simple values reads differently (see
+// Var.parseList); as such a list does not merge, parseOnto passes false
+// also for Set.derive, which reads the flags of vars that merge again.
+// Only a repeated flag gives more than one text (see repeats): the items
+// of each later list are appended, and the pairs of each later KeyValues
+// text are added (see Var.readPairs).
+func (v *Var[T]) unmarshal(texts []string, below staged, flag bool) (T, error) {
 	value, err := v.start(below)
 	if err != nil {
 		return value, err
 	}
 	if p := catch(PanicUnmarshal, func() {
-		value, err = v.fromText(texts[0], value)
+		value, err = v.fromText(texts[0], value, flag)
 		for _, text := range texts[1:] {
 			if err != nil {
 				break
@@ -970,7 +997,7 @@ func (v *Var[T]) unmarshal(texts []string, below staged) (T, error) {
 				continue
 			}
 			var more T
-			if more, err = v.fromText(text, more); err == nil {
+			if more, err = v.fromText(text, more, flag); err == nil {
 				value = appendItems(value, more)
 			}
 		}
@@ -985,14 +1012,17 @@ func (v *Var[T]) unmarshal(texts []string, below staged) (T, error) {
 
 // fromText reads a value of the var from text onto value, with the rules
 // shared by every source of text: those of Var.parseList for a list of
-// simple values, of Var.readPairs for a KeyValues, or else of
-// unmarshalText.
-func (v *Var[T]) fromText(text string, value T) (T, error) {
+// simple values, where flag tells that text is an occurrence of the flag,
+// of Var.readPairs for a KeyValues, or else of unmarshalText, after
+// boolText for a bool.
+func (v *Var[T]) fromText(text string, value T, flag bool) (T, error) {
 	switch {
 	case v.commas:
-		return v.parseList(text)
+		return v.parseList(text, flag)
 	case v.pairs:
 		return v.readPairs(text, value)
+	case v.boolean:
+		text = boolText(text)
 	}
 	return v.readText(text, value)
 }
@@ -1079,28 +1109,29 @@ func (v *Var[T]) equal(a, b T) bool {
 }
 
 // parseList reads a list of simple values from text: items separated by
-// commas (see the function parseList), a YAML list, or the YAML null (no
-// list), so that the text of any list reads back as the same list. Text
-// that starts with "[" is a YAML list. If it is not valid YAML (see
-// syntaxError), it is read as items when every item that starts with
-// "[" holds a "]" and no item holds a quote, as for IPv6 addresses with
-// a port ([::1]:7970). Otherwise the YAML syntax error is reported, as
-// for a YAML list with a typo.
-func (v *Var[T]) parseList(text string) (T, error) {
+// commas (see the function parseList), or a single item if flag (the text
+// of one occurrence of the flag), a YAML list, or the YAML null (no list),
+// so that the text of any list reads back as the same list. Text that
+// starts with "[" is a YAML list. If it is not valid YAML (see
+// syntaxError), it is read as items when every item that starts with "["
+// holds a "]" and no item holds a quote, as for IPv6 addresses with a
+// port ([::1]:7970). Otherwise the YAML syntax error is reported, as for a
+// YAML list with a typo.
+func (v *Var[T]) parseList(text string, flag bool) (T, error) {
 	zero := v.zero()
 	opts := v.set.yamlOptions()
 	switch {
 	case isNull(text):
 		return zero, nil
-	case !strings.HasPrefix(strings.TrimLeft(text, " \t"), "["):
-		return v.items(text, opts, false)
+	case !isListText(text):
+		return v.items(text, opts, false, flag)
 	}
 	value, err := v.readText(text, zero)
 	if err == nil {
 		return value, nil
 	}
 	if syntaxErr := syntaxError(text); syntaxErr != nil {
-		if items, itemsErr := v.items(text, opts, true); itemsErr == nil {
+		if items, itemsErr := v.items(text, opts, true, flag); itemsErr == nil {
 			return items, nil
 		}
 		return zero, syntaxErr
@@ -1109,12 +1140,12 @@ func (v *Var[T]) parseList(text string) (T, error) {
 }
 
 // items reads a list of simple values from text, as items separated by
-// commas (see the function parseList).
-func (v *Var[T]) items(text string, opts yaml.Options, brackets bool) (T, error) {
+// commas, or as one item (see the function parseList).
+func (v *Var[T]) items(text string, opts yaml.Options, brackets, one bool) (T, error) {
 	if v.typ == nil {
-		return parseList[T](text, opts, brackets)
+		return parseList[T](text, opts, brackets, one)
 	}
-	rv, err := parseItems(text, v.typ, opts, brackets)
+	rv, err := parseItems(text, v.typ, opts, brackets, one)
 	if err != nil {
 		return v.zero(), err
 	}
@@ -1316,12 +1347,11 @@ func (v *Var[T]) commit(updates []layerUpdate, st any) {
 // and that Load may return as it is if the value needs no copy. It does
 // so if the state is early (see state.early), or if it is not direct
 // although the value needs no copy (see state.direct). The first
-// successful read calls it once its values are stored: until then, Load
-// looks for the Set checks that call it, and reads of early states are
-// recorded. It reports whether the program read v before (see
-// readEarly) and the read changed its value: the early state holds the
-// default at version 1, and only a change of value increases it.
-// Set.updateMu and Set.mu must be held.
+// successful read calls it once its values are stored: until then, reads
+// of early states are recorded. It reports whether the program read v
+// before (see readEarly) and the read changed its value: the early state
+// holds the default at version 1, and only a change of value increases
+// it. Set.updateMu and Set.mu must be held.
 func (v *Var[T]) settle() bool {
 	st := v.loadState()
 	if st.early || !st.direct && v.clone == nil {

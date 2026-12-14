@@ -67,7 +67,8 @@
 // unmarshaled into a Go string, nor a string into a Go int. An explicit
 // YAML null ("null", "~" or a node tagged !!null) sets any Go value to its
 // zero value, except that with [DeleteNullMapEntries] it deletes the entry
-// of a Go map.
+// of a Go map, and with [SkipNullFields] it leaves a struct field as it
+// is.
 //
 // When unmarshaling into a nil any, the Go type is chosen according to the
 // YAML node:
@@ -129,7 +130,8 @@
 //   - an empty entry leaves a Go array element unchanged.
 //
 // A nil pointer, interface or map stays nil. Functions and methods such as
-// [UnmarshalerFrom] still receive the empty node.
+// [UnmarshalerFrom] still receive the empty node, except as a map entry
+// with [DeleteNullMapEntries] or a struct field with [SkipNullFields].
 //
 // # YAML Representation of Go structs
 //
