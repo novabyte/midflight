@@ -432,14 +432,14 @@ func ExampleSet_Update() {
 		tx.Override(name, "db-2.internal")
 		return nil
 	})
-	fmt.Println(err)
 	cfg.Sync(context.Background())
+	fmt.Println(err)
 	fmt.Println(host.Info().Source, host.Info().Origin)
 	// Output:
 	// connect to db-1.internal as db-1.internal
 	// midflight: db.tls_name db-1.internal does not match db.host db-2.internal (read db.host from override "admin")
-	// <nil>
 	// connect to db-2.internal as db-2.internal
+	// <nil>
 	// override admin
 }
 

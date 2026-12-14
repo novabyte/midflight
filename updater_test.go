@@ -120,6 +120,9 @@ func writeInPlace(t *testing.T, path, content string) {
 // is a symbolic link through the ..data link to a directory of the current
 // version, and ..data is replaced atomically.
 func TestWatchConfigMap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot replace the ..data link by rename, as the kubelet does on Linux")
+	}
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()

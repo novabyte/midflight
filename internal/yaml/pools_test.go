@@ -6,6 +6,7 @@ package yaml
 import (
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 // TestSlicePoolRetention checks that put clears and keeps a slice of at
@@ -25,7 +26,7 @@ func TestSlicePoolRetention(t *testing.T) {
 		t.Errorf("retained slice not cleared: %q", got)
 	}
 
-	n := maxRetainedBufferSize/16 + 1 // a string header is 16 bytes
+	n := maxRetainedBufferSize/int(unsafe.Sizeof("")) + 1
 	s = p.get(n)
 	p.put(s)
 	if *s != nil {

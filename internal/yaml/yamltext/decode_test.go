@@ -743,19 +743,25 @@ func TestDecoderLinear(t *testing.T) {
 	}
 	measure := func(in []byte) time.Duration {
 		d := new(Decoder)
-		best := time.Duration(1 << 62)
-		for range 5 {
-			start := time.Now()
+		read := func() {
 			d.reset(in, nil, WithDepthLimit(1<<20))
 			for {
 				if _, err := d.ReadToken(); err != nil {
 					if err != io.EOF {
 						t.Fatal(err)
 					}
-					break
+					return
 				}
 			}
-			best = min(best, time.Since(start))
+		}
+		best := time.Duration(1 << 62)
+		for range 5 {
+			runs, start := 0, time.Now()
+			for runs == 0 || time.Since(start) < 10*time.Millisecond {
+				read()
+				runs++
+			}
+			best = min(best, time.Since(start)/time.Duration(runs))
 		}
 		return best
 	}

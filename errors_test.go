@@ -113,7 +113,7 @@ func TestErrorFields(t *testing.T) {
 		}
 		got = append(got, e.Key+"|"+e.Source.String()+"|"+strings.TrimPrefix(e.Origin, filepath.Dir(path)))
 	}
-	want := []string{"a|file|/config.yaml:1:4", "|file|" + filepath.Join(t.TempDir(), "missing.yaml"), "b|env|$EF_B"}
+	want := []string{"a|file|" + string(filepath.Separator) + "config.yaml:1:4", "|file|" + filepath.Join(t.TempDir(), "missing.yaml"), "b|env|$EF_B"}
 	if len(got) != 3 || got[0] != want[0] || got[2] != want[2] || !strings.HasSuffix(got[1], "missing.yaml") {
 		t.Errorf("errors %q, want %q", got, want)
 	}
