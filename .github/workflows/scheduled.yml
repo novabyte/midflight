@@ -1,0 +1,67 @@
+# Copyright 2026 Chris Molozian, and Midflight Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: 'Scheduled'
+
+on:
+    schedule:
+    -   cron: '37 3 * * *'
+    workflow_dispatch:
+
+permissions:
+    contents: 'read'
+
+jobs:
+    fuzz:
+        name: 'fuzz (${{ matrix.target }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 45
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   target: 'FuzzText'
+                    package: '.'
+                -   target: 'FuzzUnmarshalAny'
+                    package: './internal/yaml'
+                -   target: 'FuzzDecoder'
+                    package: './internal/yaml/yamltext'
+                -   target: 'FuzzEncoderRoundTrip'
+                    package: './internal/yaml/yamltext'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: 'go.mod'
+                go-version-file: 'go.mod'
+        -   name: 'Fuzz for 20m'
+            env:
+                FUZZ_TARGET: '${{ matrix.target }}'
+                FUZZ_PACKAGE: '${{ matrix.package }}'
+                YAML_TEST_SUITE_REQUIRED: '1'
+            run: |
+                if ! go test -list "^$FUZZ_TARGET\$" "$FUZZ_PACKAGE" | grep -x "$FUZZ_TARGET" > /dev/null; then
+                    echo "::error::fuzz target $FUZZ_TARGET not found"
+                    exit 1
+                fi
+                go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 20m -fuzzminimizetime 30s "$FUZZ_PACKAGE"
+        -   name: 'Upload failing inputs'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@v7'
+            with:
+                if-no-files-found: 'ignore'
+                name: 'fuzz-${{ matrix.target }}'
+                path: '${{ matrix.package }}/testdata/fuzz'
+
+    govulncheck:
+        name: 'govulncheck'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: 'go.mod'
+                go-version: 'stable'
+        -   name: 'Run govulncheck'
+            run: 'go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...'
