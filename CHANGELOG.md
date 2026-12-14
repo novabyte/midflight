@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-The first preview release, planned as v0.9.0. It requires Go 1.27 or later and has no dependencies outside the standard library.
+## [0.9.0] - 2026-12-14
+
+The first preview release. It requires Go 1.27 or later and has no dependencies outside the standard library.
 
 ### Added
 
@@ -34,4 +36,5 @@ The first preview release, planned as v0.9.0. It requires Go 1.27 or later and h
 - Support for tests: `WithLookupEnv` and `WithFS` give a Set its own environment and files, such as an `fstest.MapFS`, so tests run in parallel without `t.Setenv` or temporary files.
 - A YAML 1.2 parser and encoder of its own, internal to the module, modelled on `encoding/json/v2` and partly derived from its code under Go's BSD license, and tested against the [YAML test suite](https://github.com/yaml/yaml-test-suite).
 
-[Unreleased]: https://github.com/novabyte/midflight/commits/main
+[Unreleased]: https://github.com/novabyte/midflight/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/novabyte/midflight/releases/tag/v0.9.0
