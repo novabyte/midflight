@@ -29,8 +29,8 @@ jobs:
                 -   target: 'FuzzEncoderRoundTrip'
                     package: './internal/yaml/yamltext'
         steps:
-        -   uses: 'actions/checkout@v6'
-        -   uses: 'actions/setup-go@v6'
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
             with:
                 cache-dependency-path: 'go.mod'
                 go-version-file: 'go.mod'
@@ -58,8 +58,8 @@ jobs:
         runs-on: 'ubuntu-latest'
         timeout-minutes: 10
         steps:
-        -   uses: 'actions/checkout@v6'
-        -   uses: 'actions/setup-go@v6'
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
             with:
                 cache-dependency-path: 'go.mod'
                 go-version: 'stable'
