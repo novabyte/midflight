@@ -1,0 +1,1455 @@
+// Copyright 2026 Chris Molozian, and Midflight Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package midflight_test
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"expvar"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing/fstest"
+	"time"
+
+	"github.com/novabyte/midflight"
+)
+
+func Example() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	config := "server:\n  port: 9090\n  timeout: 30s\nworkers: 2\n"
+	if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	os.Setenv("MYAPP_LOG_LEVEL", "debug")
+	defer os.Unsetenv("MYAPP_LOG_LEVEL")
+
+	flags := flag.NewFlagSet("myapp", flag.ExitOnError)
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithEnvPrefix("MYAPP"), midflight.WithFlags(flags),
+		midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	port := cfg.Define("server.port", 8080, "HTTP listen port", midflight.Between(1, 65535))
+	timeout := cfg.Define("server.timeout", 5*time.Second, "request timeout", midflight.Positive(), midflight.Dynamic())
+	cfg.Define("log.level", slog.LevelInfo, "log level", midflight.Dynamic())
+	cfg.Define("workers", 4, "number of workers", midflight.Dynamic())
+	cfg.Define("api.token", "", "API token", midflight.Secret())
+
+	flags.Parse([]string{"-workers=8"})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(port.Load(), timeout.Load())
+	for info := range cfg.All() {
+		fmt.Printf("%s = %v (%s)\n", info.Key, info.Value, info.Source)
+	}
+	// Output:
+	// 9090 30s
+	// api.token = <nil> (default)
+	// log.level = DEBUG (env)
+	// server.port = 9090 (file)
+	// server.timeout = 30s (file)
+	// workers = 8 (flag)
+}
+
+func ExampleVar_Observe() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	limit := cfg.Define("limit", 10, "requests per second", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	stop := limit.Observe(context.Background(), func(c midflight.Change[int]) {
+		if c.Initial {
+			fmt.Println("limit:", c.Value)
+			return
+		}
+		fmt.Printf("limit: %d -> %d, from %s %q\n", c.Previous, c.Value, c.Source, c.Origin)
+	})
+	defer stop()
+	// Observers run on the delivery goroutine after an update returns. Sync
+	// waits for them, so this observer sees each value. Without it, a busy
+	// observer may see only the latest of several changes.
+	ctx := context.Background()
+	limit.Override(20, "admin")
+	cfg.Sync(ctx)
+	limit.Override(20, "ops") // same value, new origin: no call
+	limit.ClearOverride("admin")
+	cfg.Sync(ctx)
+	// Output:
+	// limit: 10
+	// limit: 10 -> 20, from override "admin"
+	// limit: 20 -> 10, from default ""
+}
+
+// Two nodes of a cluster send each other their overrides and clears. A
+// node replays the operations it receives in one update, with the origin
+// "peer:" plus the sender's name, and does not send them back.
+//
+// A patch builds on each node's own value, while a replace gives both
+// nodes the same value. A clear is sent even if it clears an override that
+// came from the other node. The last operation applied wins, so a cluster
+// must order concurrent overrides itself, for example by letting one node
+// accept all admin overrides.
+func ExampleSet_OnOverride() {
+	type DB struct {
+		Host string
+		Port int
+	}
+	type node struct {
+		name  string
+		cfg   *midflight.Set
+		limit *midflight.Var[int]
+		db    *midflight.Var[DB]
+	}
+	newNode := func(name string) *node {
+		cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+		n := &node{name: name, cfg: cfg,
+			limit: cfg.Define("limit", 10, "requests per second", midflight.Dynamic()),
+			db:    cfg.Define("db", DB{Host: "db-" + name, Port: 5432}, "database", midflight.Dynamic()),
+		}
+		if err := cfg.Init(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		return n
+	}
+	a, b := newNode("a"), newNode("b")
+	describe := func(ops []midflight.OverrideOp) string {
+		var list []string
+		for _, op := range ops {
+			switch {
+			case op.Clear:
+				list = append(list, op.Key+" cleared")
+			case op.Patch:
+				list = append(list, op.Key+" patched with "+op.Text)
+			default:
+				list = append(list, op.Key+" = "+op.Text)
+			}
+		}
+		return strings.Join(list, ", ")
+	}
+	send := func(from, to *node) {
+		from.cfg.OnOverride(context.Background(), func(origin string, ops []midflight.OverrideOp) {
+			if strings.HasPrefix(origin, "peer:") {
+				return // received: not sent back
+			}
+			fmt.Printf("%s sends: %s\n", from.name, describe(ops))
+			// A real cluster needs an encrypted transport: the ops of a
+			// secret var hold its value.
+			err := to.cfg.Update("peer:"+from.name, func(tx *midflight.Tx) error {
+				for _, op := range ops {
+					tx.Apply(op)
+				}
+				return nil
+			})
+			if err != nil {
+				fmt.Println(err)
+			}
+		})
+	}
+	send(a, b)
+	send(b, a)
+	// OnOverride functions run on each Set's delivery goroutine, in update
+	// order. Delivering an update on one node makes an update on the
+	// other, so sync waits for both nodes twice.
+	sync := func() {
+		for _, n := range []*node{a, b, a, b} {
+			n.cfg.Sync(context.Background())
+		}
+	}
+	show := func() {
+		for _, n := range []*node{a, b} {
+			for info := range n.cfg.All() {
+				fmt.Printf("%s: %s = %v (%s %q)\n", n.name, info.Key, info.Value, info.Source, info.Origin)
+			}
+		}
+	}
+
+	a.limit.Override(20, "admin")
+	sync()
+	err := b.cfg.Update("admin", func(tx *midflight.Tx) error {
+		tx.Patch("db", "{port: 6432}")
+		tx.ClearOverride("limit") // received from a, but still sent
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	sync()
+	show()
+	// Output:
+	// a sends: limit = 20
+	// b sends: db patched with {port: 6432}, limit cleared
+	// a: db = {db-a 6432} (override "peer:b")
+	// a: limit = 10 (default "")
+	// b: db = {db-b 6432} (override "admin")
+	// b: limit = 10 (default "")
+}
+
+// A node that joins a cluster replays the current overrides of another
+// node in one update, with Tx.Apply.
+func ExampleSet_Overrides() {
+	newNode := func() (*midflight.Set, *midflight.Var[int], *midflight.Var[[]string]) {
+		cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+		limit := cfg.Define("limit", 10, "requests per second", midflight.Dynamic())
+		tags := cfg.Define("tags", []string{"default"}, "tags of the requests", midflight.Dynamic())
+		if err := cfg.Init(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		return cfg, limit, tags
+	}
+	running, limit, tags := newNode()
+	limit.Override(20, "admin")
+	tags.Override([]string{"a", "b,c"}, "admin")
+
+	ops := running.Overrides() // send them encrypted in a real cluster
+	for _, op := range ops {
+		fmt.Printf("%s = %s\n", op.Key, op.Text)
+	}
+	joined, limit, tags := newNode()
+	err := joined.Update("peer:running", func(tx *midflight.Tx) error {
+		for _, op := range ops {
+			tx.Apply(op)
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%d %q from %s\n", limit.Load(), tags.Load(), tags.Info().Origin)
+	// Output:
+	// limit = 20
+	// tags = [a, "b,c"]
+	// 20 ["a" "b,c"] from peer:running
+}
+
+// Set.Observe calls a function once per update that changes any of the
+// watched vars, with the Snapshot of that update.
+func ExampleSet_Observe() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	host := cfg.Define("db.host", "localhost", "database host", midflight.Dynamic())
+	port := cfg.Define("db.port", 5432, "database port", midflight.Dynamic())
+	limit := cfg.Define("limit", 100, "requests per second", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	// Reconnect once however many of host and port change. Reading both
+	// from the same Snapshot keeps them consistent.
+	cfg.Observe(context.Background(), func(snap *midflight.Snapshot) {
+		fmt.Printf("connect to %s:%d\n", host.In(snap), port.In(snap))
+	}, host, port)
+	limit.Override(50, "admin") // not watched: no call
+	port.Override(6432, "admin")
+	cfg.Sync(context.Background())
+	// Output:
+	// connect to localhost:5432
+	// connect to localhost:6432
+}
+
+// Set.Observe can watch a group as well as single vars.
+func ExampleSet_Observe_group() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := PoolConfig{MinConns: 2, MaxConns: 10}
+	pool := cfg.Bind("pool", &def,
+		midflight.Field(&def.MinConns, "minimum connections", midflight.Dynamic()),
+		midflight.Field(&def.MaxConns, "maximum connections", midflight.Dynamic()),
+	)
+	limit := cfg.Define("limit", 100, "requests per second", midflight.Dynamic())
+	level := cfg.Define("log.level", "info", "log level", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	// Resize the pool and the per-connection rate once per update of the
+	// pool or the limit.
+	cfg.Observe(context.Background(), func(snap *midflight.Snapshot) {
+		p := pool.In(snap)
+		fmt.Printf("pool %d-%d, %d requests per second each\n", p.MinConns, p.MaxConns, limit.In(snap)/p.MaxConns)
+	}, pool, limit)
+	ctx := context.Background()
+	level.Override("debug", "admin") // not watched: no call
+	pool.Var(&def.MaxConns).Override(20, "admin")
+	cfg.Sync(ctx) // without it, one call may see both updates
+	limit.Override(400, "admin")
+	cfg.Sync(ctx)
+	// Output:
+	// pool 2-10, 10 requests per second each
+	// pool 2-20, 5 requests per second each
+	// pool 2-20, 20 requests per second each
+}
+
+// An update returns once its values are applied. The Set then delivers
+// it on another goroutine: logs, observers and Set.OnOverride functions
+// run one update at a time, in order. Sync waits for that, for example
+// before a program reports that a change is in effect.
+func ExampleSet_Sync() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	limit := cfg.Define("limit", 10, "requests per second", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	var limiter atomic.Int64 // a limiter's rate, set by the observer
+	limit.Observe(context.Background(), func(c midflight.Change[int]) { limiter.Store(int64(c.Value)) })
+
+	if err := limit.Override(20, "admin"); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("limit:", limit.Load()) // applied
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cfg.Sync(ctx); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("limiter:", limiter.Load()) // and delivered
+	// Output:
+	// limit: 20
+	// limiter: 20
+}
+
+// A Snapshot keeps the values it was taken with.
+func ExampleSet_Snapshot() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	host := cfg.Define("db.host", "localhost", "database host", midflight.Dynamic())
+	port := cfg.Define("db.port", 5432, "database port", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	before := cfg.Snapshot()
+	port.Override(6432, "admin")
+	after := cfg.Snapshot()
+	fmt.Printf("%s:%d\n", host.In(before), port.In(before))
+	fmt.Printf("%s:%d\n", host.In(after), port.In(after))
+	// Output:
+	// localhost:5432
+	// localhost:6432
+}
+
+// A check of the Set validates values that depend on each other.
+func ExampleSet_Check() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	lo := cfg.Define("pool.min", 2, "minimum connections", midflight.Dynamic())
+	hi := cfg.Define("pool.max", 10, "maximum connections", midflight.Dynamic())
+	cfg.Check(func(s *midflight.Snapshot) error {
+		if lo.In(s) > hi.In(s) {
+			return fmt.Errorf("pool.min (%d) exceeds pool.max (%d)", lo.In(s), hi.In(s))
+		}
+		return nil
+	})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(hi.Override(1, "admin"))
+	fmt.Println(lo.Load(), hi.Load())
+	// Output:
+	// midflight: pool.min (2) exceeds pool.max (1) (read pool.max from override "admin")
+	// 2 10
+}
+
+// A reload is also checked against the values a restart would apply,
+// that is, without the overrides made after Init. Here the new file passes
+// with the running values, because an override hides pool.min, but it
+// would make the next start fail.
+func ExampleSet_Check_restart() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("pool:\n  min: 2\n  max: 10\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	lo := cfg.Define("pool.min", 1, "minimum connections", midflight.Dynamic())
+	hi := cfg.Define("pool.max", 1, "maximum connections", midflight.Dynamic())
+	cfg.Check(func(s *midflight.Snapshot) error {
+		if lo.In(s) > hi.In(s) {
+			return fmt.Errorf("pool.min (%d) exceeds pool.max (%d)", lo.In(s), hi.In(s))
+		}
+		return nil
+	})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	if err := lo.Override(4, "admin"); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("pool:\n  min: 20\n  max: 10\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	err = cfg.Reload(context.Background())
+	quoted := strings.Trim(strconv.Quote(path), `"`) // origins in the error are quoted
+	fmt.Println(strings.ReplaceAll(err.Error(), quoted, "config.yaml"))
+	fmt.Println(lo.Load(), hi.Load())
+	// Output:
+	// midflight: after a restart: pool.min (20) exceeds pool.max (10) (read pool.min from file "config.yaml:2:8", pool.max from file "config.yaml:3:8")
+	// 4 10
+}
+
+// Vars tied together by a Set check must change together, in one Update.
+// Overriding just one of them fails the check. The observer is called
+// once, with both new values.
+func ExampleSet_Update() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	host := cfg.Define("db.host", "db-1.internal", "database host", midflight.Dynamic())
+	name := cfg.Define("db.tls_name", "db-1.internal", "name in the certificate of the database", midflight.Dynamic())
+	cfg.Check(func(s *midflight.Snapshot) error {
+		if host.In(s) != name.In(s) {
+			return fmt.Errorf("db.tls_name %s does not match db.host %s", name.In(s), host.In(s))
+		}
+		return nil
+	})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	cfg.Observe(context.Background(), func(s *midflight.Snapshot) {
+		fmt.Println("connect to", host.In(s), "as", name.In(s))
+	}, host, name)
+
+	fmt.Println(host.Override("db-2.internal", "admin"))
+	err := cfg.Update("admin", func(tx *midflight.Tx) error {
+		tx.Override(host, "db-2.internal")
+		tx.Override(name, "db-2.internal")
+		return nil
+	})
+	fmt.Println(err)
+	cfg.Sync(context.Background())
+	fmt.Println(host.Info().Source, host.Info().Origin)
+	// Output:
+	// connect to db-1.internal as db-1.internal
+	// midflight: db.tls_name db-1.internal does not match db.host db-2.internal (read db.host from override "admin")
+	// <nil>
+	// connect to db-2.internal as db-2.internal
+	// override admin
+}
+
+// PoolConfig is the config struct of a package that does not import
+// midflight. It validates itself with a method.
+type PoolConfig struct {
+	MinConns int
+	MaxConns int
+}
+
+// Validate reports whether c is valid.
+func (c PoolConfig) Validate() error {
+	if c.MinConns > c.MaxConns {
+		return fmt.Errorf("min_conns (%d) exceeds max_conns (%d)", c.MinConns, c.MaxConns)
+	}
+	return nil
+}
+
+// Group.Check checks the whole struct of a group. Here the check is the
+// struct's Validate method, as a method expression.
+func ExampleGroup_Check() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := PoolConfig{MinConns: 2, MaxConns: 10}
+	pool := cfg.Bind("pool", &def,
+		midflight.Field(&def.MinConns, "minimum connections", midflight.Dynamic()),
+		midflight.Field(&def.MaxConns, "maximum connections", midflight.Dynamic()),
+	)
+	pool.Check(PoolConfig.Validate)
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(pool.Var(&def.MaxConns).Override(1, "admin"))
+	fmt.Printf("%+v\n", pool.Load())
+	// Output:
+	// midflight: pool: min_conns (2) exceeds max_conns (1) (read pool.max_conns from override "admin")
+	// {MinConns:2 MaxConns:10}
+}
+
+// An application can serve its own endpoint to read and change values,
+// behind its own authentication. Set.Update changes a var by key, from
+// text, with "http" as the origin. Only Dynamic vars can change.
+func Example_handler() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	cfg.Define("server.port", 8080, "HTTP listen port", midflight.Between(1, 65535))
+	cfg.Define("server.limit", 100, "requests per second", midflight.Between(1, 1000), midflight.Dynamic())
+	cfg.Define("api.token", "", "API token", midflight.Secret())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
+		for info := range cfg.All() {
+			text := info.Text // the same syntax that PUT accepts
+			if info.Secret {
+				text = "[secret]"
+			}
+			fmt.Fprintf(w, "%s = %s, from %s", info.Key, text, info.Source)
+			if info.Origin != "" {
+				fmt.Fprintf(w, " (%s)", info.Origin)
+			}
+			fmt.Fprintln(w)
+		}
+	})
+	status := func(err error) int {
+		switch {
+		case errors.Is(err, midflight.ErrUnknownKey):
+			return http.StatusNotFound
+		case errors.Is(err, midflight.ErrRestartOnly):
+			return http.StatusConflict
+		}
+		return http.StatusBadRequest
+	}
+	mux.HandleFunc("PUT /config/{key}", func(w http.ResponseWriter, r *http.Request) {
+		text, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err == nil {
+			// The body is the value: drop the line break that clients such
+			// as curl --data-binary @file may send.
+			err = cfg.Update("http", func(tx *midflight.Tx) error {
+				tx.Patch(r.PathValue("key"), strings.TrimRight(string(text), "\r\n"))
+				return nil
+			})
+		}
+		if err != nil {
+			http.Error(w, err.Error(), status(err))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /config/{key}", func(w http.ResponseWriter, r *http.Request) {
+		err := cfg.Update("http", func(tx *midflight.Tx) error {
+			tx.ClearOverride(r.PathValue("key"))
+			return nil
+		})
+		if err != nil {
+			http.Error(w, err.Error(), status(err))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// Serve mux behind the application's authentication (left out here).
+
+	for _, r := range []*http.Request{
+		httptest.NewRequest("PUT", "/config/server.limit", strings.NewReader("50\n")),
+		httptest.NewRequest("PUT", "/config/server.limit", strings.NewReader("0")),
+		httptest.NewRequest("PUT", "/config/server.limt", strings.NewReader("50")),
+		httptest.NewRequest("PUT", "/config/server.port", strings.NewReader("9090")),
+		httptest.NewRequest("GET", "/config", nil),
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		fmt.Printf("%s %s: %d\n%s", r.Method, r.URL, w.Code, w.Body)
+	}
+	// Output:
+	// PUT /config/server.limit: 204
+	// PUT /config/server.limit: 400
+	// midflight: server.limit: 0 is not between 1 and 1000
+	// PUT /config/server.limt: 404
+	// midflight: unknown key "server.limt"
+	// PUT /config/server.port: 409
+	// midflight: server.port: restart-only: its value changes only on restart (see midflight.Dynamic)
+	// GET /config: 200
+	// api.token = [secret], from default
+	// server.limit = 50, from override (http)
+	// server.port = 8080, from default
+}
+
+// Status lets a health check tell whether the configuration is up to
+// date, without showing it. It also lists environment variables with the
+// Set's prefix that no var reads, such as a misspelt one. It does so
+// whatever the logger; this Set discards its logs, which would otherwise
+// warn through slog.Default.
+func ExampleSet_Status() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("workers: 4\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	os.Setenv("MYAPP_WORKER", "8") // misspelt: the var reads MYAPP_WORKERS
+	defer os.Unsetenv("MYAPP_WORKER")
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithEnvPrefix("MYAPP"),
+		midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	workers := cfg.Define("workers", 1, "number of workers", midflight.Dynamic())
+
+	healthz := func(w http.ResponseWriter, r *http.Request) {
+		st := cfg.Status()
+		switch {
+		case !st.Loaded:
+			// Before Init, or Init failed: the values are the defaults.
+			http.Error(w, "config not loaded", http.StatusServiceUnavailable)
+		case st.Err != nil:
+			// Still serving the last good values. st.Err names files
+			// and keys, so log it rather than serve it.
+			fmt.Fprintln(w, "ok, config stale")
+		default:
+			fmt.Fprintln(w, "ok")
+		}
+	}
+	check := func() {
+		w := httptest.NewRecorder()
+		healthz(w, httptest.NewRequest("GET", "/healthz", nil))
+		fmt.Printf("%d %s", w.Code, w.Body)
+	}
+
+	check()
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	check()
+	fmt.Println("unknown environment variables:", cfg.Status().UnknownEnv)
+	if err := os.WriteFile(path, []byte("workers: many\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(cfg.Reload(context.Background()) != nil, workers.Load())
+	check()
+	// Output:
+	// 503 config not loaded
+	// 200 ok
+	// unknown environment variables: [MYAPP_WORKER]
+	// true 4
+	// 200 ok, config stale
+}
+
+// MetricsHooks connect a Set to any metrics library. This example uses
+// expvar maps; a Prometheus CounterVec or an OpenTelemetry counter works
+// the same way, with the labels as attributes. An observer that panics
+// after Init is logged and counted, and the value stays applied.
+func ExampleMetricsHooks() {
+	var reads, changes, rejected, panics expvar.Map
+	hooks := midflight.MetricsHooks{
+		Read: func(trigger midflight.Trigger, _ time.Duration, _ int, err error) {
+			result := "ok"
+			if err != nil {
+				result = "error"
+			}
+			reads.Add(trigger.String()+" "+result, 1)
+		},
+		Changed: func(key string, src midflight.Source) { changes.Add(key+" "+src.String(), 1) },
+		Rejected: func(key string, _ midflight.Source, reason midflight.RejectReason, _ error) {
+			rejected.Add(key+" "+reason.String(), 1)
+		},
+		Panicked: func(key string, kind midflight.PanicKind, _ error) { panics.Add(key+" "+kind.String(), 1) },
+	}
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)), midflight.WithMetricsHooks(hooks))
+	limit := cfg.Define("limit", 10, "requests per second", midflight.Between(1, 100), midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	limit.Observe(context.Background(), func(c midflight.Change[int]) {
+		if c.Value > 50 {
+			panic("limiter cannot go above 50") // a bug
+		}
+	})
+
+	limit.Override(20, "admin")
+	limit.Override(500, "admin") // rejected
+	limit.Override(60, "admin")  // applied; the observer panics
+	cfg.Reload(context.Background())
+	cfg.Sync(context.Background()) // changes are reported on delivery
+	fmt.Println("reads:", reads.String())
+	fmt.Println("changes:", changes.String())
+	fmt.Println("rejected:", rejected.String())
+	fmt.Println("panics:", panics.String())
+	fmt.Println("limit:", limit.Load())
+	// Output:
+	// reads: {"init ok": 1, "reload ok": 1}
+	// changes: {"limit override": 2}
+	// rejected: {"limit check": 1}
+	// panics: {"limit observer": 1}
+	// limit: 60
+}
+
+// A var is restart-only unless it is Dynamic. A restart-only var, such as
+// a listen port, keeps its Init value: a reload that changes it marks a
+// restart as required, and overrides fail. A Dynamic var follows reloads
+// and overrides.
+func ExampleDynamic() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("port: 8080\nlimit: 10\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	port := cfg.Define("port", 80, "HTTP port")
+	limit := cfg.Define("limit", 1, "requests per second", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("port: 9090\nlimit: 20\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Reload(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(port.Load(), limit.Load(), port.Info().RestartRequired)
+	fmt.Println(port.Override(9091, "admin"))
+	// Output:
+	// 8080 20 true
+	// midflight: port: restart-only: its value changes only on restart (see midflight.Dynamic)
+}
+
+// A setting with no sensible default, such as a database URL, is
+// Required. Init fails unless a source other than the default sets it,
+// with one error per missing var that lists the ways to set it. The var's
+// checks (here NotEmpty) skip its default, which it never holds after
+// Init.
+func ExampleRequired() {
+	fsys := fstest.MapFS{
+		"config.yaml":             {Data: []byte("server: {port: 9090}\n")},
+		"run/secrets/db_password": {Data: []byte("s3cr3t\n")},
+	}
+	newConfig := func(env map[string]string) (*midflight.Set, *midflight.Var[string]) {
+		flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+		cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithFlags(flags), midflight.WithFiles("config.yaml"),
+			midflight.WithFS(fsys), midflight.WithLookupEnv(func(key string) (string, bool) {
+				v, ok := env[key]
+				return v, ok
+			}), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+		cfg.Define("server.port", 8080, "HTTP port")
+		dbURL := cfg.Define("db.url", "", "database URL", midflight.Required(), midflight.NotEmpty())
+		cfg.Define("db.password", "", "database password", midflight.Required(), midflight.Secret(), midflight.EnvFile())
+		flags.Parse(nil)
+		return cfg, dbURL
+	}
+
+	cfg, _ := newConfig(nil)
+	for e := range midflight.Errors(cfg.Init(context.Background())) {
+		fmt.Println(e)
+	}
+
+	cfg, dbURL := newConfig(map[string]string{"MYAPP_DB_URL": "postgres://db/app", "MYAPP_DB_PASSWORD_FILE": "run/secrets/db_password"})
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(dbURL.Load(), dbURL.Info().Source)
+	// Output:
+	// midflight: db.url: required: set $MYAPP_DB_URL, -db.url, or db.url in a file
+	// midflight: db.password: required: set $MYAPP_DB_PASSWORD, $MYAPP_DB_PASSWORD_FILE, -db.password, or db.password in a file
+	// postgres://db/app env
+}
+
+// Options have no type parameter, so one list can serve vars of several
+// types. A check must take the var's type; otherwise Define panics with
+// the code to write.
+func ExampleVarOption() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	live := []midflight.VarOption{midflight.Dynamic(), midflight.Positive()}
+	workers := cfg.Define("workers", 4, "number of workers", live...)
+	timeout := cfg.Define("timeout", 5*time.Second, "request timeout", live...)
+	ratio := cfg.Define("ratio", 0.5, "share of traffic", live...)
+	window := cfg.Define("window", time.Minute, "0 to disable", midflight.OrZero(midflight.Positive()), midflight.Dynamic())
+	func() {
+		defer func() { fmt.Println(recover()) }()
+		cfg.Define("burst", 1.5, "burst factor", midflight.Between(1, 10))
+	}()
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(workers.Override(0, "admin"))
+	fmt.Println(timeout.Override(-time.Second, "admin"))
+	fmt.Println(ratio.Override(0, "admin"))
+	fmt.Println(window.Override(0, "admin"), window.Load())
+	// Output:
+	// midflight: Define("burst"): Between(int) given to a var of type float64; write Between(1.0, 10.0)
+	// midflight: workers: 0 is not positive
+	// midflight: timeout: -1s is not positive
+	// midflight: ratio: 0 is not positive
+	// <nil> 0s
+}
+
+// An Updater can apply changes from any source, such as a message queue,
+// with the methods of the Set.
+func ExampleUpdater() {
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	limit := cfg.Define("limit", 10, "requests per second", midflight.Between(1, 100), midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	messages := make(chan string)
+	var queue midflight.Updater = func(ctx context.Context, s *midflight.Set) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case msg := <-messages:
+				key, value, _ := strings.Cut(msg, "=")
+				err := s.Update("queue", func(tx *midflight.Tx) error {
+					tx.Patch(key, value)
+					return nil
+				})
+				if err != nil {
+					fmt.Println(err)
+				}
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- cfg.Run(ctx, queue) }()
+
+	messages <- "limit=500"
+	messages <- "limit=50"
+	cancel()
+	if err := <-done; err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(limit.Load())
+	// Output:
+	// midflight: limit: 500 is not between 1 and 100
+	// 50
+}
+
+// Bind makes a var of each field of a package's config struct, so the
+// package does not need to import midflight.
+func ExampleSet_Bind() {
+	type DBConfig struct { // in the package that uses it
+		URL      string `yaml:"url"`
+		MaxConns int
+		Timeout  time.Duration
+	}
+	os.Setenv("MYAPP_DB_MAX_CONNS", "20")
+	defer os.Unsetenv("MYAPP_DB_MAX_CONNS")
+
+	cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := DBConfig{URL: "postgres://localhost/app", MaxConns: 10, Timeout: 5 * time.Second}
+	db := cfg.Bind("db", &def,
+		midflight.Field(&def.URL, "database URL", midflight.NotEmpty()),
+		midflight.Field(&def.MaxConns, "most open connections", midflight.Positive()),
+		midflight.Field(&def.Timeout, "query timeout", midflight.Positive(), midflight.Dynamic()),
+	)
+	db.Observe(context.Background(), func(c DBConfig) { fmt.Printf("%+v\n", c) })
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	if err := db.Var(&def.Timeout).Override(time.Second, "admin"); err != nil {
+		log.Fatal(err)
+	}
+	cfg.Sync(context.Background())
+	// Output:
+	// {URL:postgres://localhost/app MaxConns:10 Timeout:5s}
+	// {URL:postgres://localhost/app MaxConns:20 Timeout:5s}
+	// {URL:postgres://localhost/app MaxConns:20 Timeout:1s}
+}
+
+// Bind reads usage tags: each field with one becomes a var with the tag
+// as its usage. Field with an empty usage adds options without repeating
+// the text. A field tagged yaml:"-" is not a setting.
+func ExampleSet_Bind_tags() {
+	type DBConfig struct { // in the package that uses it
+		URL      string        `yaml:"url" usage:"database URL"`
+		MaxConns int           `usage:"most open connections"`
+		Timeout  time.Duration `usage:"query timeout"`
+		DSN      string        `yaml:"-"` // derived from URL by the package
+	}
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := DBConfig{URL: "postgres://localhost/app", MaxConns: 10, Timeout: 5 * time.Second}
+	db := cfg.Bind("db", &def,
+		midflight.Field(&def.Timeout, "", midflight.Positive(), midflight.Dynamic()),
+	)
+	cfg.PrintDefaults(os.Stdout)
+	if err := flags.Parse([]string{"-db.max_conns", "20"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%+v\n", db.Load())
+	// Output:
+	// db:
+	//   -db.max_conns int
+	//     	most open connections (default 10)
+	//   -db.timeout duration
+	//     	query timeout (default 5s; dynamic)
+	//   -db.url string
+	//     	database URL (default "postgres://localhost/app")
+	// {URL:postgres://localhost/app MaxConns:20 Timeout:5s DSN:}
+}
+
+// A Redacted field keeps a secret out of all program output, not only the
+// package's: the group's struct prints and logs "[redacted]" in its place,
+// and Reveal returns the value. Its var is secret, as if Secret were
+// given.
+func ExampleRedacted() {
+	type DBConfig struct { // in the package that uses it
+		URL      string                     `usage:"database URL"`
+		Password midflight.Redacted[string] `usage:"database password"`
+	}
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := DBConfig{URL: "postgres://db.internal/app"}
+	db := cfg.Bind("db", &def)
+	if err := flags.Parse([]string{"-db.password", "hunter2"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	c := db.Load()
+	fmt.Printf("%v %+v\n", c, c)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}}))
+	logger.Info("connecting", "db", c, "password", c.Password)
+	for info := range cfg.All() {
+		fmt.Printf("%s secret=%t text=%q\n", info.Key, info.Secret, info.Text)
+	}
+	fmt.Println(c.Password.Reveal())
+	// Output:
+	// {postgres://db.internal/app [redacted]} {URL:postgres://db.internal/app Password:[redacted]}
+	// level=INFO msg=connecting db="{URL:postgres://db.internal/app Password:[redacted]}" password=[redacted]
+	// db.password secret=true text=""
+	// db.url secret=false text="postgres://db.internal/app"
+	// hunter2
+}
+
+// WithUnknownKeys(WarnUnknownKeys) lets a program read files written for
+// an earlier version that hold keys it no longer reads. Instead of
+// failing, Init logs each one at Warn, with its position and the hint the
+// error would carry, and lists it in Status.UnknownKeys.
+func ExampleWithUnknownKeys() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("server:\n  port: 8080\n  max_procs: 4 # removed in v2\nserver.timeout: 5s\n"), 0o644)
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		switch a.Key {
+		case slog.TimeKey:
+			return slog.Attr{}
+		case "origin":
+			return slog.String(a.Key, strings.TrimPrefix(a.Value.String(), dir+string(os.PathSeparator)))
+		}
+		return a
+	}}))
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithUnknownKeys(midflight.WarnUnknownKeys), midflight.WithLogger(logger))
+	port := cfg.Define("server.port", 80, "HTTP listen port")
+	cfg.Define("server.timeout", time.Second, "request timeout")
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(port.Load())
+	for _, key := range cfg.Status().UnknownKeys {
+		fmt.Println(strings.TrimPrefix(key, dir+string(os.PathSeparator)))
+	}
+	// Output:
+	// level=INFO msg="midflight: config loaded" files=1 vars=2 changes=1 default=1 file=1 env=0 flag=0 override=0
+	// level=WARN msg="midflight: unknown key, ignored" key=server.max_procs origin=config.yaml:3:3 err="unknown key \"server.max_procs\""
+	// level=WARN msg="midflight: unknown key, ignored" key=server.timeout origin=config.yaml:4:1 err="unknown key \"server.timeout\" (keys nest in files: server: {timeout: ...})"
+	// 8080
+	// config.yaml: "server.max_procs"
+	// config.yaml: "server.timeout"
+}
+
+// RejectUnknownKeysOnReload is the default policy for unknown keys. Init
+// warns about them, as WarnUnknownKeys does, so a binary restarted on
+// files written for a newer version still starts. A reload accepts the
+// unknown keys that the last successful read had too, but fails if the
+// files gain a new one, and the vars keep their values, as with
+// RejectUnknownKeys.
+func ExampleWithUnknownKeys_default() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("port: 8080\ncache_size: 64 # read from v2 on\n"), 0o644)
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			switch a.Key {
+			case slog.TimeKey:
+				return slog.Attr{}
+			case "origin":
+				return slog.String(a.Key, strings.TrimPrefix(a.Value.String(), dir+string(os.PathSeparator)))
+			}
+			return a
+		}}))
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithLogger(logger))
+	limit := cfg.Define("limit", 10, "request limit", midflight.Dynamic())
+	cfg.Define("port", 80, "HTTP listen port")
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	os.WriteFile(path, []byte("port: 8080\ncache_size: 64\nlimit: 20\n"), 0o644)
+	if err := cfg.Reload(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(limit.Load(), len(cfg.Status().UnknownKeys))
+
+	os.WriteFile(path, []byte("port: 8080\ncache_size: 64\nlimt: 30\n"), 0o644)
+	err = cfg.Reload(context.Background())
+	fmt.Println(strings.ReplaceAll(err.Error(), dir+string(os.PathSeparator), ""))
+	fmt.Println(limit.Load())
+
+	os.WriteFile(path, []byte("port: 8080\nlimit: 30\n"), 0o644)
+	if err := cfg.Reload(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(limit.Load(), cfg.Status().UnknownKeys)
+	// Output:
+	// level=WARN msg="midflight: unknown key, ignored" key=cache_size origin=config.yaml:2:1 err="unknown key \"cache_size\""
+	// 20 1
+	// midflight: config.yaml:3:1: unknown key "limt"
+	// 20
+	// 30 []
+}
+
+// The sources of a struct var merge, as if every file were read onto one
+// struct. Here local.yaml changes the port from base.yaml and keeps its
+// host, and the environment changes the pool size and keeps the rest.
+func ExampleSet_Define_structs() {
+	type DBConfig struct {
+		Host     string
+		Port     int
+		MaxConns int
+	}
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	base, local := filepath.Join(dir, "base.yaml"), filepath.Join(dir, "local.yaml")
+	os.WriteFile(base, []byte("db:\n  host: db.internal\n  port: 5432\n"), 0o644)
+	os.WriteFile(local, []byte("db:\n  port: 5433\n"), 0o644)
+	os.Setenv("MYAPP_DB", "{max_conns: 20}")
+	defer os.Unsetenv("MYAPP_DB")
+
+	cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithFiles(base, local),
+		midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	db := cfg.Define("db", DBConfig{Host: "localhost", Port: 5432, MaxConns: 10}, "database settings")
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%+v from %s\n", db.Load(), db.Info().Source)
+	// Output:
+	// {Host:db.internal Port:5433 MaxConns:20} from env
+}
+
+// Lists use the same text in environment variables, flags and Tx.Patch:
+// comma-separated items (IPv6 addresses with a port work), or a YAML list,
+// whose items may contain commas. A list flag may be repeated; each use
+// adds its items.
+func ExampleSet_Define_lists() {
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	seeds := cfg.Define("cluster.seeds", []netip.AddrPort(nil), "addresses of the seed nodes")
+	tags := cfg.Define("tags", []string{"default"}, "tags of the node", midflight.Dynamic())
+	args := []string{"-cluster.seeds=[::1]:7970,[::2]:7970", "-cluster.seeds", "10.0.0.3:7970", "-tags", "[a, 'b,c']"}
+	if err := flags.Parse(args); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(seeds.Load())
+	fmt.Printf("%q\n", tags.Load())
+	err := cfg.Update("admin", func(tx *midflight.Tx) error {
+		tx.Patch("tags", "x, y")
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%q as %s\n", tags.Load(), tags.Info().Text)
+	// Output:
+	// [[::1]:7970 [::2]:7970 10.0.0.3:7970]
+	// ["a" "b,c"]
+	// ["x" "y"] as [x, y]
+}
+
+// PrintDefaults writes the help for a program's settings, for use in the
+// Usage function of its flags.
+func ExampleSet_PrintDefaults() {
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithFlags(flags), midflight.WithFilesFlag("config"),
+		midflight.WithFiles("/etc/myapp/config.yaml"), midflight.WithOptionalFiles("/etc/myapp/local.yaml"))
+	cfg.Define("server.port", 8080, "HTTP listen port", midflight.Between(1, 65535))
+	cfg.Define("server.timeout", 5*time.Second, "request timeout", midflight.Positive(), midflight.Dynamic())
+	cfg.Define("server.hosts", []string{"localhost"}, "allowed hosts")
+	cfg.Define("log.level", slog.LevelInfo, "minimum level of the logs", midflight.Dynamic())
+	cfg.Define("api.token", "", "API token", midflight.Secret())
+	flags.Usage = func() {
+		fmt.Fprintf(flags.Output(), "Usage: %s [flags]\n\n", flags.Name())
+		cfg.PrintDefaults(flags.Output())
+	}
+	flags.SetOutput(os.Stdout)
+	flags.Usage()
+	// Output:
+	// Usage: myapp [flags]
+	//
+	//   -config file
+	//     	read settings from the YAML file in place of the default files; repeat the flag for more files, later ones taking precedence ($MYAPP_CONFIG: files separated as in PATH; default /etc/myapp/config.yaml, optional /etc/myapp/local.yaml)
+	//
+	// api:
+	//   -api.token string
+	//     	API token ($MYAPP_API_TOKEN; secret)
+	//
+	// log:
+	//   -log.level level
+	//     	minimum level of the logs ($MYAPP_LOG_LEVEL; default INFO; dynamic)
+	//
+	// server:
+	//   -server.hosts list
+	//     	allowed hosts (YAML list, e.g. [a, b]; repeat the flag to add items; $MYAPP_SERVER_HOSTS; default [localhost])
+	//   -server.port int
+	//     	HTTP listen port ($MYAPP_SERVER_PORT; default 8080)
+	//   -server.timeout duration
+	//     	request timeout ($MYAPP_SERVER_TIMEOUT; default 5s; dynamic)
+}
+
+// WithKeyNaming sets how keys are derived from Go field names, both for
+// the fields of a group and for those of struct values.
+func ExampleWithKeyNaming() {
+	type DBConfig struct {
+		MaxConns    int
+		IdleTimeout time.Duration
+	}
+	cfg := midflight.New(midflight.WithKeyNaming(midflight.KebabCase), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	def := DBConfig{MaxConns: 10, IdleTimeout: time.Minute}
+	cfg.Bind("db", &def,
+		midflight.Field(&def.MaxConns, "most open connections"),
+		midflight.Field(&def.IdleTimeout, "how long a connection may stay idle"),
+	)
+	for info := range cfg.All() {
+		fmt.Println(info.Key)
+	}
+	// Output:
+	// db.idle-timeout
+	// db.max-conns
+}
+
+// WithFilesFlag lets the command line (-config, repeatable) or an
+// environment variable ($MYAPP_CONFIG, a list like PATH) name the YAML
+// files to load. They replace the files given to New, as a flag replaces
+// its default.
+func ExampleWithFilesFlag() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	def := filepath.Join(dir, "default.yaml")
+	base, local := filepath.Join(dir, "base.yaml"), filepath.Join(dir, "local.yaml")
+	os.WriteFile(def, []byte("workers: 1\nname: default\n"), 0o644)
+	os.WriteFile(base, []byte("workers: 2\nname: base\n"), 0o644)
+	os.WriteFile(local, []byte("workers: 8\n"), 0o644)
+	os.Setenv("MYAPP_CONFIG", base+string(os.PathListSeparator)+local)
+	defer os.Unsetenv("MYAPP_CONFIG")
+
+	flags := flag.NewFlagSet("myapp", flag.ExitOnError)
+	cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithFlags(flags), midflight.WithFilesFlag("config"),
+		midflight.WithOptionalFiles(def), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	workers := cfg.Define("workers", 1, "number of workers")
+	name := cfg.Define("name", "", "instance name")
+	flags.Parse(nil)
+	if err := cfg.Init(context.Background()); err != nil { // reads cfg.Files()
+		log.Fatal(err)
+	}
+	for _, f := range cfg.Files() {
+		fmt.Println(filepath.Base(f.Path), f.Optional)
+	}
+	fmt.Println(workers.Load(), name.Load())
+	// Output:
+	// base.yaml false
+	// local.yaml false
+	// 8 base
+}
+
+// WithFS and WithLookupEnv supply a Set's files and environment, so tests
+// of a program's configuration need neither temp files nor t.Setenv and
+// can run in parallel. Here the program builds its Set in a function, and
+// its tests pass the two options with an fstest.MapFS and a map.
+func ExampleWithFS() {
+	// The program's function; main calls it without options.
+	newConfig := func(opts ...midflight.Option) (*midflight.Set, *midflight.Var[int], *midflight.Var[time.Duration]) {
+		cfg := midflight.New(append([]midflight.Option{midflight.WithEnvPrefix("MYAPP"), midflight.WithFiles("config.yaml")}, opts...)...)
+		port := cfg.Define("server.port", 8080, "port to listen on", midflight.Between(1, 65535))
+		timeout := cfg.Define("server.timeout", 5*time.Second, "timeout of a request")
+		return cfg, port, timeout
+	}
+
+	// A test, which may call t.Parallel:
+	fsys := fstest.MapFS{"config.yaml": {Data: []byte("server:\n  port: 9090\n")}}
+	env := map[string]string{"MYAPP_SERVER_TIMEOUT": "2s"}
+	opts := []midflight.Option{midflight.WithFS(fsys), midflight.WithLookupEnv(func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	}), midflight.WithLogger(slog.New(slog.DiscardHandler))}
+	cfg, port, timeout := newConfig(opts...)
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(port.Load(), port.Info().Origin, timeout.Load(), timeout.Info().Origin)
+
+	fsys["config.yaml"] = &fstest.MapFile{Data: []byte("server:\n  port: 0\n")}
+	cfg, _, _ = newConfig(opts...)
+	fmt.Println(cfg.Init(context.Background()))
+	// Output:
+	// 9090 config.yaml:2:9 2s $MYAPP_SERVER_TIMEOUT
+	// midflight: config.yaml:2:9: server.port: 0 is not between 1 and 65535
+}
+
+// A command that needs only a few settings, such as a health check run as
+// its own process, reads them with a small Set that ignores the other keys
+// in the files. An invalid value elsewhere, which the server rejected
+// while keeping its last good values, then does not make it fail.
+//
+// The small Set reads the same files as the program's Set: once the flags
+// are parsed, Files returns them, in order, for WithFiles and
+// WithOptionalFiles. Here the health check also takes its own flags after
+// its name on the command line.
+func Example_auxiliaryCommand() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("server:\n  addr: :9090\n  timeout: soon\n"), 0o644) // timeout is invalid
+
+	// The program's Set defines every setting, so it rejects the file.
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithFilesFlag("config"),
+		midflight.WithOptionalFiles("/etc/myapp/config.yaml"))
+	cfg.Define("server.addr", ":8080", "listen address")
+	cfg.Define("server.timeout", 5*time.Second, "request timeout")
+
+	flags.Parse([]string{"-config", path, "healthcheck", "-server.addr=:7070"})
+	fmt.Println(cfg.Init(context.Background()) != nil)
+	if flags.Arg(0) == "healthcheck" {
+		// The health check: a Set of just the settings it needs, over
+		// the files of cfg, with a FlagSet of its own.
+		checkFlags := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+		opts := []midflight.Option{midflight.WithFlags(checkFlags), midflight.WithUnknownKeys(midflight.IgnoreUnknownKeys)}
+		for _, f := range cfg.Files() {
+			if f.Optional {
+				opts = append(opts, midflight.WithOptionalFiles(f.Path))
+			} else {
+				opts = append(opts, midflight.WithFiles(f.Path))
+			}
+		}
+		probe := midflight.New(opts...)
+		addr := probe.Define("server.addr", ":8080", "listen address")
+		checkFlags.Parse(flags.Args()[1:])
+		if err := probe.Init(context.Background()); err != nil { // reads the files of -config
+			log.Fatal(err)
+		}
+		fmt.Println(addr.Load(), addr.Info().Source)
+	}
+	// Output:
+	// true
+	// :7070 flag
+}
+
+// Init and Reload report each problem as an *Error. Ranging over Errors
+// lets a program log one record per problem, with its key and origin.
+// With RejectUnknownKeys, a misspelt key also fails Init.
+func ExampleError() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("wokers: 4\nserver:\n  port: http\n"), 0o644)
+
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithUnknownKeys(midflight.RejectUnknownKeys))
+	cfg.Define("server.port", 8080, "HTTP listen port")
+	cfg.Define("workers", 1, "number of workers")
+	err = cfg.Init(context.Background())
+	for e := range midflight.Errors(err) {
+		fmt.Printf("key=%s source=%s origin=%s: %v\n", e.Key, e.Source, strings.TrimPrefix(e.Origin, dir+string(os.PathSeparator)), e.Err)
+	}
+	// Output:
+	// key=wokers source=file origin=config.yaml:1:1: unknown key "wokers"
+	// key=server.port source=file origin=config.yaml:3:9: yaml: cannot unmarshal YAML string "http" into Go int
+}
+
+// A KeyValues var holds KEY=VALUE pairs, such as the environment of code
+// a server runs. Pairs merge by key across files, environment and flags;
+// the last value of a key wins. Text that does not start with "[" is a
+// single pair, commas included.
+func ExampleKeyValues() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	base, local := filepath.Join(dir, "base.yaml"), filepath.Join(dir, "local.yaml")
+	os.WriteFile(base, []byte("runtime:\n  env:\n    - A=1\n    - B=2\n"), 0o644)
+	os.WriteFile(local, []byte("runtime:\n  env: [B=3, C=x=y]\n"), 0o644)
+	os.Setenv("MYAPP_RUNTIME_ENV", "FEATURE_FLAGS=store,events")
+	defer os.Unsetenv("MYAPP_RUNTIME_ENV")
+
+	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
+	cfg := midflight.New(midflight.WithFiles(base, local), midflight.WithEnvPrefix("MYAPP"), midflight.WithFlags(flags),
+		midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	env := cfg.Define("runtime.env", midflight.KeyValues(nil), "environment of the runtime modules")
+	if err := flags.Parse([]string{"-runtime.env", "A=9", "-runtime.env", "D=4"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	pairs := env.Load()
+	fmt.Println(pairs["A"], pairs["B"], pairs["C"], pairs["D"], pairs["FEATURE_FLAGS"])
+	fmt.Println(env.Info().Text)
+	// Output:
+	// 9 3 x=y 4 store,events
+	// [A=9, B=3, C=x=y, D=4, "FEATURE_FLAGS=store,events"]
+}
+
+// Alias keeps the old key of a renamed var, so files, environment
+// variables and flags written for an earlier version still set it. Each
+// use of an old key is reported.
+func ExampleAlias() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("runtime:\n  min_count: 32 # renamed lua_min_count in v2\n"), 0o644)
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		switch a.Key {
+		case slog.TimeKey:
+			return slog.Attr{}
+		case "origin":
+			return slog.String(a.Key, strings.TrimPrefix(a.Value.String(), dir+string(os.PathSeparator)))
+		}
+		return a
+	}}))
+	cfg := midflight.New(midflight.WithFiles(path), midflight.WithLogger(logger))
+	type RuntimeConfig struct {
+		LuaMinCount int `yaml:"lua_min_count" usage:"Lua VMs kept ready"`
+	}
+	def := RuntimeConfig{LuaMinCount: 16}
+	runtimeCfg := cfg.Bind("runtime", &def, midflight.Field(&def.LuaMinCount, "", midflight.Alias("min_count")))
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(runtimeCfg.Load().LuaMinCount)
+	for _, use := range cfg.Status().DeprecatedKeys {
+		fmt.Println(strings.TrimPrefix(use, dir+string(os.PathSeparator)))
+	}
+	// Output:
+	// level=INFO msg="midflight: config loaded" files=1 vars=1 changes=1 default=0 file=1 env=0 flag=0 override=0
+	// level=WARN msg="midflight: deprecated key" key=runtime.lua_min_count old=runtime.min_count use=runtime.lua_min_count origin=config.yaml:2:3
+	// 32
+	// config.yaml: "runtime.min_count" (use "runtime.lua_min_count")
+}
+
+// EnvFile reads a secret from the file named by an environment variable,
+// the way Docker and Kubernetes mount secrets, rather than from the
+// environment or the command line.
+func ExampleEnvFile() {
+	dir, err := os.MkdirTemp("", "midflight")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	secret := filepath.Join(dir, "db_password")
+	os.WriteFile(secret, []byte("s3cr3t\n"), 0o600)
+	os.Setenv("MYAPP_DB_PASSWORD_FILE", secret)
+	defer os.Unsetenv("MYAPP_DB_PASSWORD_FILE")
+
+	cfg := midflight.New(midflight.WithEnvPrefix("MYAPP"), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	password := cfg.Define("db.password", "", "database password", midflight.Secret(), midflight.EnvFile())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	info := password.Info()
+	fmt.Println(len(password.Load()), info.Source, info.Origin, password)
+	// Output:
+	// 6 env $MYAPP_DB_PASSWORD_FILE [redacted]
+}
+
+// A type with unexported state, such as *tls.Config, is copied with the
+// function registered for it by WithClone, wherever it appears in a var's
+// value, so each reader gets its own copy. Without one, Define panics with
+// the code to write: the Set never calls a Clone method by itself.
+func ExampleWithClone() {
+	type server struct {
+		Addr string
+		TLS  *tls.Config `yaml:"-"` // set by the program
+	}
+	def := server{Addr: ":8443", TLS: &tls.Config{MinVersion: tls.VersionTLS13}}
+	discard := midflight.WithLogger(slog.New(slog.DiscardHandler))
+	func() {
+		defer func() { fmt.Println(recover()) }()
+		midflight.New(discard).Define("server", def, "HTTPS server")
+	}()
+
+	cfg := midflight.New(discard, midflight.WithClone(func(c *tls.Config) *tls.Config { return c.Clone() }))
+	srv := cfg.Define("server", def, "HTTPS server")
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	s := srv.Load()
+	s.TLS.MinVersion = tls.VersionTLS12 // changes the copy only
+	fmt.Println(srv.Load().TLS.MinVersion == tls.VersionTLS13)
+	// Output:
+	// midflight: Define("server"): *tls.Config has a Clone method and unexported fields; register it with midflight.WithClone(func(c *tls.Config) *tls.Config { return c.Clone() }) in New
+	// true
+}
+
+// The function registered by WithEqual decides whether an update changes
+// a value of its type, wherever it appears in a var's value. Here host
+// names that differ only in case are equal, so an override that changes
+// only the case is no change and the observer is not called.
+func ExampleWithEqual() {
+	type host string
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)),
+		midflight.WithEqual(func(a, b host) bool { return strings.EqualFold(string(a), string(b)) }))
+	upstream := cfg.Define("upstream", []host{"db.example.com"}, "upstream hosts", midflight.Dynamic())
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	upstream.Observe(context.Background(), func(c midflight.Change[[]host]) { fmt.Println("upstream:", c.Value) })
+	for _, hosts := range [][]host{{"DB.example.com"}, {"db2.example.com"}} {
+		if err := upstream.Override(hosts, "admin"); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := cfg.Sync(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// upstream: [db.example.com]
+	// upstream: [db2.example.com]
+}
