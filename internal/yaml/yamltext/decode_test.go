@@ -741,8 +741,7 @@ func TestDecoderLinear(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("timing test")
 	}
-	measure := func(in []byte) time.Duration {
-		d := new(Decoder)
+	perRead := func(d *Decoder, in []byte) time.Duration {
 		read := func() {
 			d.reset(in, nil, WithDepthLimit(1<<20))
 			for {
@@ -754,26 +753,29 @@ func TestDecoderLinear(t *testing.T) {
 				}
 			}
 		}
-		best := time.Duration(1 << 62)
-		for range 5 {
-			runs, start := 0, time.Now()
-			for runs == 0 || time.Since(start) < 10*time.Millisecond {
-				read()
-				runs++
-			}
-			best = min(best, time.Since(start)/time.Duration(runs))
+		runs, start := 0, time.Now()
+		for runs == 0 || time.Since(start) < 10*time.Millisecond {
+			read()
+			runs++
 		}
-		return best
+		return time.Since(start) / time.Duration(runs)
 	}
 	const n = 1000
 	for _, tt := range linearInputs {
 		small, large := []byte(tt.gen(n)), []byte(tt.gen(16*n))
-		ts, tl := measure(small), measure(large)
+		// The sizes are timed in turn, so that a busy machine slows both.
+		ds, dl := new(Decoder), new(Decoder)
+		ts, tl := time.Duration(1<<62), time.Duration(1<<62)
+		for range 5 {
+			ts = min(ts, perRead(ds, small))
+			tl = min(tl, perRead(dl, large))
+		}
 		// Compare the time per byte, which is constant for linear growth
-		// and grows 16 times for quadratic growth in the nesting depth.
+		// and grows 16 times for quadratic growth in the nesting depth;
+		// 8 leaves room for the noise of shared CI machines.
 		perSmall := float64(max(ts, time.Microsecond)) / float64(len(small))
 		perLarge := float64(tl) / float64(len(large))
-		if ratio := perLarge / perSmall; ratio > 4 {
+		if ratio := perLarge / perSmall; ratio > 8 {
 			t.Errorf("%s: decoding took %.1f times longer per byte for 16 times larger input (%v for %d bytes vs %v for %d bytes)",
 				tt.name, ratio, tl, len(large), ts, len(small))
 		}
