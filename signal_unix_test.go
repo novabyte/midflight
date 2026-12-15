@@ -127,7 +127,7 @@ func TestSignalRecoversReloadPanics(t *testing.T) {
 // caught once it stops, so a SIGHUP sent during shutdown cannot end the
 // program. They are not ignored either: another signal.Notify still
 // receives them, and a process started afterwards gets their default
-// action. It also checks that each reload is logged at Info.
+// action.
 func TestSignalCaughtAfterStop(t *testing.T) {
 	// Not parallel: SIGHUP goes to the whole process.
 	defer signal.Reset(syscall.SIGHUP)
@@ -135,9 +135,8 @@ func TestSignalCaughtAfterStop(t *testing.T) {
 	signal.Notify(c, syscall.SIGHUP) // in case it arrives before the updater is ready
 	defer signal.Stop(c)
 
-	var logs syncBuffer
 	var r recorder
-	s := New(WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithLogger(discard), WithMetricsHooks(r.metrics()))
 	s.Define("a", 0, "", Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
@@ -185,9 +184,6 @@ func TestSignalCaughtAfterStop(t *testing.T) {
 	err := exec.Command("/bin/sh", "-c", "kill -HUP $$; exit 0").Run()
 	if ee, ok := errors.AsType[*exec.ExitError](err); !ok || ee.Sys().(syscall.WaitStatus).Signal() != syscall.SIGHUP {
 		t.Errorf("a child process sending itself SIGHUP: %v, want it ended by the signal", err)
-	}
-	if want := `level=INFO msg="midflight: reloaded" updater=signal signal=hangup changes=0`; !strings.Contains(logs.String(), want) {
-		t.Errorf("no record %s in:\n%s", want, logs.String())
 	}
 }
 

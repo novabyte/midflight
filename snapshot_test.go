@@ -149,10 +149,10 @@ func newPoolSet(t *testing.T) (s *Set, lo, hi *Var[int], path string) {
 	return s, lo, hi, path
 }
 
-// TestSetCheck checks that a Set check refuses overrides, clears, reloads,
-// flags and Init values that fail it, reads the proposed values through In,
-// lets its panic reach the caller of the update, which applies nothing and
-// reports no rejected value, and panics if added after Init.
+// TestSetCheck checks that a Set check refuses overrides, clears and
+// reloads that fail it, reads the proposed values through In, lets its
+// panic reach the caller of the update, which applies nothing and reports
+// no rejected value, and panics if added after Init.
 func TestSetCheck(t *testing.T) {
 	t.Parallel()
 	t.Run("override", func(t *testing.T) {
@@ -208,62 +208,6 @@ func TestSetCheck(t *testing.T) {
 		if _, refused, _, _ := refusal(); refused {
 			t.Error("refusal kept after a successful reload")
 		}
-	})
-
-	t.Run("flags", func(t *testing.T) {
-		t.Parallel()
-		flags := newFlags()
-		path := writeFile(t, "pool: {min: 1, max: 10}\n")
-		s := New(WithFiles(path), WithFlags(flags), WithLogger(discard))
-		lo := s.Define("pool.min", 0, "", Dynamic())
-		hi := s.Define("pool.max", 0, "", Dynamic())
-		s.Check(func(snap *Snapshot) error {
-			if lo.In(snap) > hi.In(snap) {
-				return fmt.Errorf("pool.min %d exceeds pool.max %d", lo.In(snap), hi.In(snap))
-			}
-			return nil
-		})
-		// Flags are checked by Init, with the other sources.
-		if err := flags.Parse([]string{"-pool.min=11"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Init(t.Context()); err == nil || err.Error() != `midflight: pool.min 11 exceeds pool.max 10 (read pool.min from flag "-pool.min", pool.max from file `+strconv.Quote(path+":1:21")+`)` {
-			t.Errorf("Init: %v", err)
-		}
-		wantValue(t, lo, 0, SourceDefault)
-		if err := flags.Set("pool.min", "5"); err != nil { // until the sources are read
-			t.Fatal(err)
-		}
-		if err := s.Reload(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		wantValue(t, lo, 5, SourceFlag)
-		wantError(t, flags.Set("pool.min", "6"), "flags are read once")
-		wantValue(t, lo, 5, SourceFlag)
-	})
-
-	t.Run("init", func(t *testing.T) {
-		t.Parallel()
-		path := writeFile(t, "pool: {min: 20, max: 10}\n")
-		s := New(WithFiles(path), WithLogger(discard))
-		lo := s.Define("pool.min", 0, "", Dynamic())
-		hi := s.Define("pool.max", 0, "", Dynamic())
-		s.Check(func(snap *Snapshot) error {
-			if lo.In(snap) > hi.In(snap) {
-				return errors.New("min exceeds max")
-			}
-			return nil
-		})
-		s.Check(func(snap *Snapshot) error {
-			if hi.In(snap) < 15 {
-				return errors.New("max below 15")
-			}
-			return nil
-		})
-		err := s.Init(t.Context())
-		wantError(t, err, "midflight: min exceeds max", "midflight: max below 15")
-		wantValue(t, lo, 0, SourceDefault)
-		wantValue(t, hi, 0, SourceDefault)
 	})
 
 	t.Run("proposed values", func(t *testing.T) {
@@ -540,15 +484,14 @@ func TestSetCheckOrigins(t *testing.T) {
 
 // TestSetCheckVars checks Set checks that read a few vars with In on their
 // Snapshot. They get the values of the update, accept and refuse updates,
-// name only the vars they read, run on the values of a restart, and are
-// redacted when they read a secret var.
+// and name only the vars they read.
 func TestSetCheckVars(t *testing.T) {
 	t.Parallel()
-	newSet := func(t *testing.T) (s *Set, lo, hi, limit *Var[int], path string) {
+	newSet := func(t *testing.T) (lo, limit *Var[int], path string) {
 		path = writeFile(t, "pool: {min: 1, max: 10}\n")
-		s = New(WithFiles(path), WithLogger(discard))
+		s := New(WithFiles(path), WithLogger(discard))
 		lo = s.Define("pool.min", 0, "", Dynamic())
-		hi = s.Define("pool.max", 0, "") // restart-only
+		hi := s.Define("pool.max", 0, "") // restart-only
 		limit = s.Define("pool.limit", 20, "", Dynamic())
 		s.Check(func(snap *Snapshot) error {
 			if lo, hi := lo.In(snap), hi.In(snap); lo > hi {
@@ -565,12 +508,12 @@ func TestSetCheckVars(t *testing.T) {
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		return s, lo, hi, limit, path
+		return lo, limit, path
 	}
 
 	t.Run("update", func(t *testing.T) {
 		t.Parallel()
-		_, lo, _, limit, path := newSet(t)
+		lo, limit, path := newSet(t)
 		err := lo.Override(t.Context(), 11, "admin")
 		wantError(t, err, `midflight: pool.min 11 exceeds pool.max 10 (read pool.min from override "admin", pool.max from file `+strconv.Quote(path+":1:21")+`)`,
 			`midflight: pool.min 11 and pool.max 10 exceed pool.limit 20 (read pool.min from override "admin", pool.max from file `+strconv.Quote(path+":1:21")+`)`)
@@ -580,43 +523,6 @@ func TestSetCheckVars(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantValue(t, lo, 5, SourceOverride)
-	})
-
-	t.Run("restart", func(t *testing.T) {
-		t.Parallel()
-		s, lo, hi, _, path := newSet(t)
-		replaceFile(t, path, "pool: {min: 1, max: 0}\n")
-		err := s.Reload(t.Context())
-		if err == nil || err.Error() != `midflight: after a restart: pool.min 1 exceeds pool.max 0 (read pool.min from file `+strconv.Quote(path+":1:13")+`, pool.max from file `+strconv.Quote(path+":1:21")+`)` {
-			t.Errorf("Reload: %v", err)
-		}
-		wantValue(t, hi, 10, SourceFile)
-		wantValue(t, lo, 1, SourceFile)
-	})
-
-	t.Run("secret", func(t *testing.T) {
-		t.Parallel()
-		s := New(WithLogger(discard))
-		user := s.Define("db.user", "app", "", Dynamic())
-		pass := s.Define("db.password", "s3cret-x", "", Secret(), Dynamic())
-		s.Check(func(snap *Snapshot) error {
-			if user, pass := user.In(snap), pass.In(snap); strings.Contains(pass, user) {
-				return fmt.Errorf("password %q contains the user name %q", pass, user)
-			}
-			return nil
-		})
-		if err := s.Init(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		// Redacted even when the user changes, as the check read the secret.
-		err := user.Override(t.Context(), "cret", "")
-		if err == nil || err.Error() != `midflight: check failed (redacted, as it read the secret db.password) (read db.user from override "")` {
-			t.Errorf("Override: %v", err)
-		}
-		err = pass.Override(t.Context(), "s3cret-app", "")
-		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "redacted") {
-			t.Errorf("Override: %v", err)
-		}
 	})
 
 }

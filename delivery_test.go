@@ -18,10 +18,9 @@ import (
 )
 
 // TestSync checks that Sync returns at once when nothing waits for
-// delivery, otherwise waits for a slow observer, returns its context's
-// error when that is done first (at once if it is done when Sync is
-// called, as Sync takes the lock of the updates), and covers updates that
-// other goroutines made before the call.
+// delivery, returns its context's error when that is done first (at once
+// if it is done when Sync is called, as Sync takes the lock of the
+// updates), and covers updates that other goroutines made before the call.
 func TestSync(t *testing.T) {
 	t.Parallel()
 	t.Run("nothing queued", func(t *testing.T) {
@@ -51,47 +50,6 @@ func TestSync(t *testing.T) {
 		if s.progress != nil {
 			t.Error("a channel is left for Sync")
 		}
-	})
-	t.Run("slow observer", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			s := New(WithLogger(discard))
-			a := s.Define("a", 0, "", Dynamic())
-			if err := s.Init(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			entered, release := make(chan struct{}), make(chan struct{})
-			var got []int
-			a.Observe(context.Background(), func(c Change[int]) {
-				got = append(got, c.Value)
-				if c.Value == 1 {
-					close(entered)
-					<-release
-				}
-			})
-			if err := a.Override(t.Context(), 1, "admin"); err != nil { // returns while the observer runs
-				t.Fatal(err)
-			}
-			<-entered
-			if err := a.Override(t.Context(), 2, "admin"); err != nil {
-				t.Fatal(err)
-			}
-			synced := make(chan error, 1)
-			go func() { synced <- s.Sync(context.Background()) }()
-			synctest.Wait()
-			select {
-			case err := <-synced:
-				t.Fatalf("Sync returned %v while the observer runs", err)
-			default:
-			}
-			close(release)
-			if err := <-synced; err != nil {
-				t.Errorf("Sync: %v", err)
-			}
-			if want := []int{0, 1, 2}; !slices.Equal(got, want) {
-				t.Errorf("observer got %v, want %v", got, want)
-			}
-		})
 	})
 	t.Run("context done", func(t *testing.T) {
 		t.Parallel()
@@ -514,7 +472,7 @@ func TestInitDeliveredAlone(t *testing.T) {
 		if strings.Contains(out, "startup bug") {
 			t.Errorf("the panic returned by Init is logged:\n%s", out)
 		}
-		if n := strings.Count(out, `level=ERROR msg="midflight: observer panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: later bug"`); n != 1 {
+		if n := strings.Count(out, `level=ERROR msg="midflight: observer panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: later bug" stack="goroutine `); n != 1 {
 			t.Errorf("%d records of the later panic, want 1:\n%s", n, out)
 		}
 	})

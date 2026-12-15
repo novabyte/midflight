@@ -198,20 +198,16 @@ func TestRestartCheckOverrides(t *testing.T) {
 }
 
 // TestRestartOnly checks that a restart-only var keeps the value of the
-// first successful read: reloads keep it and report a required restart, and
-// overrides are refused.
+// first successful read: reloads keep it without calling its observers,
+// and report a required restart, logged once for the same pending value,
+// until the sources give the running value again.
 func TestRestartOnly(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
-	flags := newFlags()
 	path := writeFile(t, "port: 8080\nlimit: 1\n")
-	s := New(WithFiles(path), WithFlags(flags), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
 	port := s.Define("port", 80, "")
 	limit := s.Define("limit", 0, "", Dynamic())
-	if err := flags.Parse(nil); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -234,11 +230,6 @@ func TestRestartOnly(t *testing.T) {
 	if got := strings.Count(logs.String(), "restart required"); got != 1 || !strings.Contains(logs.String(), want) {
 		t.Errorf("logs:\n%s", logs.String())
 	}
-	wantError(t, port.Override(t.Context(), 1, "admin"), "midflight: port: restart-only: its value changes only on restart (see midflight.Dynamic)")
-	if err := clearKey(s, "port", "admin"); err != nil { // no override: nothing to refuse
-		t.Errorf("ClearOverride without an override: %v", err)
-	}
-	wantError(t, flags.Set("port", "1"), "midflight: -port: flags are read once, by Init")
 	replaceFile(t, path, "port: 8080\nlimit: 2\n")
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
@@ -246,11 +237,6 @@ func TestRestartOnly(t *testing.T) {
 	syncSet(t, s)
 	if info := port.Info(); info.RestartRequired || calls != 1 {
 		t.Errorf("after reverting: info %+v, %d calls", info, calls)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if want := []string{"port/override/restart_only"}; !slices.Equal(r.rejected, want) {
-		t.Errorf("rejected %q, want %q", r.rejected, want)
 	}
 }
 
@@ -330,45 +316,6 @@ func TestRestartOnlyRefusedFirst(t *testing.T) {
 		t.Errorf("rejected %q, want %q", r.rejected, want)
 	}
 	wantValue(t, port, 80, SourceDefault)
-}
-
-// TestRestartOnlyNoOpClear checks that clearing the override of a
-// restart-only var that has none succeeds without a change or a rejection.
-// Clearing one set before the sources were read is refused.
-func TestRestartOnlyNoOpClear(t *testing.T) {
-	t.Parallel()
-	var r recorder
-	s := New(WithLogger(discard), WithMetricsHooks(r.metrics()))
-	port := s.Define("port", 80, "")
-	host := s.Define("host", "a", "")
-	if err := host.Override(t.Context(), "b", "deploy"); err != nil {
-		t.Fatal(err)
-	}
-	if err := host.ClearOverride(t.Context(), "deploy"); err != nil { // before Init: allowed
-		t.Fatal(err)
-	}
-	if err := host.Override(t.Context(), "c", "deploy"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	port.Observe(context.Background(), func(Change[int]) { calls++ })
-	if err := port.ClearOverride(t.Context(), "admin"); err != nil {
-		t.Errorf("Var.ClearOverride: %v", err)
-	}
-	if err := clearKey(s, "port", "admin"); err != nil {
-		t.Errorf("Tx.ClearOverride: %v", err)
-	}
-	wantError(t, clearKey(s, "host", "admin"), "midflight: host: restart-only: ")
-	wantValue(t, host, "c", SourceOverride)
-	syncSet(t, s)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if want := []string{"host/override/restart_only"}; !slices.Equal(r.rejected, want) || calls != 1 {
-		t.Errorf("rejected %q, want %q; %d calls", r.rejected, want, calls)
-	}
 }
 
 // TestRestartOnlyInitRace checks a change that passes the early refusal

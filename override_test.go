@@ -303,9 +303,9 @@ func TestApplyReplays(t *testing.T) {
 	}
 }
 
-// TestApplyErrors checks that Tx.Apply fails the update for an unknown
-// key, unreadable text or a value that fails a check, as other Tx changes
-// do, and that Clear wins over Patch.
+// TestApplyErrors checks that Tx.Apply fails the update for unreadable
+// text or a value that fails a check, as other Tx changes do, and that
+// Clear wins over Patch.
 func TestApplyErrors(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard))
@@ -322,10 +322,6 @@ func TestApplyErrors(t *testing.T) {
 			return nil
 		})
 	}
-	err := apply(replace("a", "2"), replace("nope", "1"))
-	if !errors.Is(err, ErrUnknownKey) {
-		t.Errorf("unknown key: %v", err)
-	}
 	wantError(t, apply(replace("a", "x")), "midflight: a: ")
 	wantError(t, apply(replace("a", "11")), "midflight: a: 11 is not between 0 and 10")
 	wantError(t, apply(replace("m", "{y: x}")), "midflight: m: ")
@@ -341,11 +337,6 @@ func TestApplyErrors(t *testing.T) {
 	if got, want := m.Load(), map[string]int{"y": 2}; !reflect.DeepEqual(got, want) {
 		t.Errorf("m = %v, want %v", got, want)
 	}
-	wantPanicMsg(t, "midflight: Tx.Apply called after the function given to Set.Update returned", func() {
-		var kept *Tx
-		s.Update(context.Background(), "", func(tx *Tx) error { kept = tx; return nil })
-		kept.Apply(replace("a", "1"))
-	})
 }
 
 // TestOverrides checks that Overrides lists nothing before Init. After

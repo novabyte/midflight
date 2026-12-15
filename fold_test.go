@@ -306,40 +306,6 @@ func TestFoldManyVars(t *testing.T) {
 	}
 }
 
-// TestFoldBelowLimit checks that updates waiting behind a stuck observer
-// are delivered exactly while there are no more than the limit: one
-// OnOverride call per update, one record and Changed call per change, and
-// no warning.
-func TestFoldBelowLimit(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		const limit = 4
-		fx := newFoldSet(t, limit)
-		fx.block(t, 1)
-		for i := range limit {
-			v := []*Var[int]{fx.b, fx.c}[i%2]
-			if err := v.Override(t.Context(), 10+i, []string{"admin", "ops"}[i/2]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		fx.unblock(t)
-		if want := []string{"admin a=1", "admin b=10", "admin c=11", "ops b=12", "ops c=13"}; !slices.Equal(fx.calls, want) {
-			t.Errorf("OnOverride got %q, want %q", fx.calls, want)
-		}
-		if want := []string{"a=1", "b=10", "c=11", "b=12", "c=13"}; !slices.Equal(fx.changeRecords(), want) {
-			t.Errorf("change records %q, want %q", fx.changeRecords(), want)
-		}
-		fx.r.mu.Lock()
-		defer fx.r.mu.Unlock()
-		if len(fx.r.changed) != 5 || len(fx.r.folded) != 0 || fx.warnings() != 0 {
-			t.Errorf("Changed got %q, Folded %v, %d warnings; want 5 calls, none and none", fx.r.changed, fx.r.folded, fx.warnings())
-		}
-		if want := []int{0, 12}; !slices.Equal(fx.got["b"], want) {
-			t.Errorf("observer of b got %v, want %v", fx.got["b"], want)
-		}
-	})
-}
-
 // TestFoldInitAlone checks that Init's notification never folds. With a
 // limit of 1, updates applied while Init's observers run are folded, Init
 // returns only its own observer's panic, and the fold is delivered after

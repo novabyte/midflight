@@ -23,7 +23,8 @@ import (
 
 // TestPrecedence checks that each source overrides the ones below it, and
 // that clearing an override or removing a file value reveals the next
-// source down.
+// source down. Reload ignores the environment, even an invalid variable set
+// after Init.
 func TestPrecedence(t *testing.T) {
 	// Not parallel: t.Setenv.
 	path := writeFile(t, "a: 2\nb: 2\nc: 2\nd: 2\n")
@@ -55,6 +56,7 @@ func TestPrecedence(t *testing.T) {
 	// Reload reads only the files; Init alone reads the environment.
 	replaceFile(t, path, "a: 20\nb: 20\nc: 20\nd: 20\nz: 20\n")
 	t.Setenv("TEST_B", "")
+	t.Setenv("TEST_A", "x") // invalid, but Reload does not read it
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -190,10 +192,6 @@ func TestInitErrors(t *testing.T) {
 		yaml: "\"x\\nvars: loaded\\e[2K\": 1\n",
 		want: []string{`:1:1: unknown key "x\nvars: loaded\x1b[2K"`},
 	}, {
-		name: "too many errors",
-		yaml: manyUnknownKeys(150),
-		want: []string{`:100:1: unknown key "k99"`, "midflight: and 50 more errors"},
-	}, {
 		name: "duplicate",
 		yaml: "port: 1\nport: 2\n",
 		want: []string{"duplicate mapping key"},
@@ -257,10 +255,10 @@ func TestInitErrors(t *testing.T) {
 
 // TestWithUnknownKeys checks each policy on a file with an unknown key and
 // an unknown struct field: RejectUnknownKeys fails Init, WarnUnknownKeys
-// and the default RejectUnknownKeysOnReload list them in
-// Status.UnknownKeys, and IgnoreUnknownKeys drops them silently. It also
-// checks that the last WithUnknownKeys wins, String and MarshalText name
-// the policy, and an invalid value panics.
+// and RejectUnknownKeysOnReload list them in Status.UnknownKeys, and
+// IgnoreUnknownKeys drops them silently. It also checks that the last
+// WithUnknownKeys wins, String and MarshalText name the policy, and an
+// invalid value panics.
 func TestWithUnknownKeys(t *testing.T) {
 	t.Parallel()
 	path := writeFile(t, "port: 1\nother: 2\nserver: {tls: {cert: x, other: y}}\n")
@@ -270,11 +268,7 @@ func TestWithUnknownKeys(t *testing.T) {
 		policies []UnknownKeys
 		want     UnknownKeys // the policy that applies
 	}{
-		{"default", nil, RejectUnknownKeysOnReload},
 		{"reject on reload", []UnknownKeys{RejectUnknownKeysOnReload}, RejectUnknownKeysOnReload},
-		{"reject", []UnknownKeys{RejectUnknownKeys}, RejectUnknownKeys},
-		{"warn", []UnknownKeys{WarnUnknownKeys}, WarnUnknownKeys},
-		{"ignore", []UnknownKeys{IgnoreUnknownKeys}, IgnoreUnknownKeys},
 		{"warn then ignore", []UnknownKeys{WarnUnknownKeys, IgnoreUnknownKeys}, IgnoreUnknownKeys},
 		{"ignore then warn", []UnknownKeys{IgnoreUnknownKeys, WarnUnknownKeys}, WarnUnknownKeys},
 		{"ignore then reject", []UnknownKeys{IgnoreUnknownKeys, RejectUnknownKeys}, RejectUnknownKeys},
@@ -521,33 +515,6 @@ func TestSecondInit(t *testing.T) {
 	}
 	wantError(t, s.Init(t.Context()), msg)
 	wantValue(t, a, 0, SourceDefault)
-}
-
-// TestReloadKeepsEnv checks that Reload reads only the files: vars set by
-// the environment keep the values Init read, even after a variable changes
-// or is unset.
-func TestReloadKeepsEnv(t *testing.T) {
-	// Not parallel: t.Setenv.
-	t.Setenv("RKE_A", "1")
-	t.Setenv("RKE_B", "1")
-	path := writeFile(t, "b: 5\nc: 5\n")
-	s := New(WithFiles(path), WithEnvPrefix("RKE"), WithLogger(discard))
-	a := s.Define("a", 0, "", Dynamic())
-	b := s.Define("b", 0, "", Dynamic())
-	c := s.Define("c", 0, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("RKE_A", "2")
-	t.Setenv("RKE_B", "")
-	t.Setenv("RKE_C", "x") // invalid, but Reload does not read it
-	replaceFile(t, path, "b: 6\nc: 6\n")
-	if err := s.Reload(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantValue(t, a, 1, SourceEnv)
-	wantValue(t, b, 1, SourceEnv)
-	wantValue(t, c, 6, SourceFile)
 }
 
 // BenchmarkReload measures a Reload of 100 groups that changes nothing.

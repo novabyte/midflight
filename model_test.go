@@ -222,18 +222,17 @@ func (m *model) update(next modelLayers, start map[string]modelLayer, bad bool, 
 	if msg := m.unset(next, ""); msg != "" {
 		return next, modelWant{err: true, msg: msg}
 	}
+	var restart modelLayers
 	if start != nil {
-		sources := next.clone()
-		sources[SourceOverride] = start
-		if msg := m.unset(sources, "after a restart: "); msg != "" {
+		restart = next.clone()
+		restart[SourceOverride] = start
+		if msg := m.unset(restart, "after a restart: "); msg != "" {
 			return next, modelWant{err: true, msg: msg}
 		}
 	}
 	msgs := setChecks(next, "midflight: ")
 	if len(msgs) == 0 && start != nil {
-		sources := next.clone()
-		sources[SourceOverride] = start
-		msgs = setChecks(sources, "midflight: after a restart: ")
+		msgs = setChecks(restart, "midflight: after a restart: ")
 	}
 	if len(msgs) > 0 {
 		return next, modelWant{err: true, msg: strings.Join(msgs, "\n")}
@@ -918,11 +917,6 @@ func (r *modelRun) run(n int) {
 
 // step runs one random operation and checks the Set.
 func (r *modelRun) step(i int) {
-	before := make(map[string]Change[any])
-	for _, key := range r.m.keys {
-		v, src, origin := r.m.layers.get(key)
-		before[key] = Change[any]{Value: v, Source: src, Origin: origin}
-	}
 	var (
 		desc string
 		err  error
@@ -1012,16 +1006,15 @@ func (r *modelRun) step(i int) {
 		r.m.failing = want.err
 	}
 	r.log = append(r.log, fmt.Sprintf("%d: %s: %v", i, desc, err))
-	if problems := r.check(before, err, want, read); len(problems) > 0 {
+	if problems := r.check(err, want, read); len(problems) > 0 {
 		r.t.Fatalf("seed %d, operation %d: %s: %v\n%s\n\noperations:\n%s",
 			r.seed, i, desc, err, strings.Join(problems, "\n"), strings.Join(r.log, "\n"))
 	}
 }
 
 // check compares the Set with the model after an operation that returned
-// err, and returns the differences. before holds each var's value, source
-// and origin before the operation.
-func (r *modelRun) check(before map[string]Change[any], err error, want modelWant, read bool) []string {
+// err, and returns the differences.
+func (r *modelRun) check(err error, want modelWant, read bool) []string {
 	syncSet(r.t, r.s) // observers and OnOverride functions have run
 	var problems []string
 	report := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
@@ -1070,12 +1063,12 @@ func (r *modelRun) check(before map[string]Change[any], err error, want modelWan
 
 		calls := r.calls[key]
 		delete(r.calls, key)
-		if v != before[key].Value {
+		prev := r.last[key]
+		if v != prev {
 			changed = append(changed, key)
 		}
 		// An observer gets value changes since its last call, not changes
 		// of source or origin alone.
-		prev := r.last[key]
 		if v == prev {
 			if len(calls) > 0 {
 				report("observer of %s called with %+v, want no call", key, calls)

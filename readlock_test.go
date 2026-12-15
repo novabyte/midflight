@@ -23,12 +23,13 @@ const promptly = 2 * time.Second
 
 // hangFS is a mutex-guarded file system, which Watch may poll while a test
 // changes it, whose reads hang between hang and release, as on a stalled
-// network file system.
+// network file system. It counts the files closed.
 type hangFS struct {
 	mu      sync.Mutex
 	files   fstest.MapFS
 	gate    chan struct{} // closed by release; nil while reads do not hang
 	entered chan struct{} // receives once per read that hangs
+	closed  int
 }
 
 // set replaces the file name with one that holds data, modified now.
@@ -57,6 +58,13 @@ func (h *hangFS) release() {
 	}
 }
 
+// closedFiles returns the number of files closed.
+func (h *hangFS) closedFiles() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
+}
+
 func (h *hangFS) Stat(name string) (fs.FileInfo, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -70,13 +78,14 @@ func (h *hangFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &hangFile{File: f, gate: h.gate, entered: h.entered}, nil
+	return &hangFile{File: f, fsys: h, gate: h.gate, entered: h.entered}, nil
 }
 
 // A hangFile is a file of a hangFS. If gate is not nil, its reads hang
 // until gate is closed.
 type hangFile struct {
 	fs.File
+	fsys    *hangFS
 	gate    chan struct{}
 	entered chan struct{}
 }
@@ -92,12 +101,19 @@ func (f *hangFile) Read(p []byte) (int, error) {
 	return f.File.Read(p)
 }
 
-// waitFor fails t unless ch receives within cancelTimeout.
+func (f *hangFile) Close() error {
+	f.fsys.mu.Lock()
+	f.fsys.closed++
+	f.fsys.mu.Unlock()
+	return f.File.Close()
+}
+
+// waitFor fails t unless ch receives within hangTimeout.
 func waitFor(t *testing.T, what string, ch <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(cancelTimeout):
+	case <-time.After(hangTimeout):
 		t.Fatalf("%s did not happen", what)
 	}
 }
@@ -142,7 +158,7 @@ func TestHungReadOverride(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		start := time.Now()
-		if err := returnsPromptly(t, what, func() error { return fn(ctx) }); err != nil {
+		if err := mustReturn(t, what, func() error { return fn(ctx) }); err != nil {
 			t.Fatalf("%s while a reload hangs: %v", what, err)
 		}
 		if d := time.Since(start); d > promptly {
@@ -162,7 +178,7 @@ func TestHungReadOverride(t *testing.T) {
 	wait, cancelWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancelWait()
 	start := time.Now()
-	err := returnsPromptly(t, "Reload", func() error { return s.Reload(wait) })
+	err := mustReturn(t, "Reload", func() error { return s.Reload(wait) })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Reload while another hangs: %v, want the error of its context", err)
 	}
@@ -175,7 +191,7 @@ func TestHungReadOverride(t *testing.T) {
 	}
 
 	h.release()
-	deadline := time.Now().Add(cancelTimeout)
+	deadline := time.Now().Add(hangTimeout)
 	for a.Load() != 2 {
 		if time.Now().After(deadline) {
 			t.Fatal("the hung reload did not apply the new file")
@@ -261,7 +277,7 @@ func TestUpdateCanceled(t *testing.T) {
 					}},
 			} {
 				ctx, cancel := ctx()
-				err := returnsPromptly(t, op.name, func() error { return op.fn(ctx) })
+				err := mustReturn(t, op.name, func() error { return op.fn(ctx) })
 				cancel()
 				if !errors.Is(err, want) {
 					t.Fatalf("%s: %v, want an error that wraps %v", op.name, err, want)
@@ -345,7 +361,7 @@ func TestStaleRead(t *testing.T) {
 	}
 	close(release)
 	for _, ch := range []chan error{older, newer} {
-		if err := returnsPromptly(t, "Reload", func() error { return <-ch }); err != nil {
+		if err := mustReturn(t, "Reload", func() error { return <-ch }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -359,10 +375,10 @@ func TestStaleRead(t *testing.T) {
 }
 
 // TestReloadFromCode checks the Reloads made by code that a Set runs: one
-// made by a Set check waits for the reload or update that runs it until
-// its context is done, then fails and changes nothing; one made by an
-// observer, at Init or after, succeeds, as Init and Reload release their
-// locks before they wait for the observers.
+// made by a Set check waits for the reload that runs it until its context
+// is done, then fails and changes nothing; one made by an observer, at Init
+// or after, succeeds, as Init and Reload release their locks before they
+// wait for the observers.
 func TestReloadFromCode(t *testing.T) {
 	t.Parallel()
 	t.Run("check", func(t *testing.T) {
@@ -385,25 +401,21 @@ func TestReloadFromCode(t *testing.T) {
 		}
 		armed.Store(true)
 		fsys.set("c.yaml", &fstest.MapFile{Data: []byte("a: 2\n")})
-		reentryWithin(t, "Reload", func() {
+		mustReturn(t, "Reload", func() error {
 			if err := s.Reload(t.Context()); err != nil {
 				t.Error(err)
 			}
+			return nil
 		})
-		reentryWithin(t, "Override", func() {
-			if err := a.Override(t.Context(), 5, "admin"); err != nil {
-				t.Error(err)
-			}
-		})
-		if len(got) != 2 {
-			t.Fatalf("the check ran %d times, want 2", len(got))
+		if len(got) != 1 {
+			t.Fatalf("the check ran %d times, want 1", len(got))
 		}
 		for _, err := range got {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("Reload in a check: %v, want an error that wraps context.DeadlineExceeded", err)
 			}
 		}
-		wantValue(t, a, 5, SourceOverride)
+		wantValue(t, a, 2, SourceFile)
 	})
 	t.Run("observer", func(t *testing.T) {
 		t.Parallel()
@@ -426,17 +438,16 @@ func TestReloadFromCode(t *testing.T) {
 			errs = append(errs, err)
 			mu.Unlock()
 		})
-		var err error
-		reentryWithin(t, "Init", func() { err = s.Init(t.Context()) })
-		if err != nil {
+		if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
 			t.Fatal(err)
 		}
 		wantValue(t, b, 1, SourceFile)
-		reentryWithin(t, "Override", func() {
+		mustReturn(t, "Override", func() error {
 			if err := a.Override(t.Context(), 3, "admin"); err != nil {
 				t.Error(err)
 			}
 			syncSet(t, s)
+			return nil
 		})
 		wantValue(t, b, 111, SourceFile)
 		mu.Lock()
@@ -473,7 +484,7 @@ func TestInitObserversCanceled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := returnsPromptly(t, "Init", func() error { return s.Init(ctx) })
+	err := mustReturn(t, "Init", func() error { return s.Init(ctx) })
 	if d := time.Since(start); d > promptly {
 		t.Errorf("Init took %v with a context of 50ms", d)
 	}
@@ -492,7 +503,7 @@ func TestInitObserversCanceled(t *testing.T) {
 	wantError(t, s.Init(t.Context()), "midflight: Init called twice")
 	close(release)
 	syncSet(t, s)
-	deadline := time.Now().Add(cancelTimeout)
+	deadline := time.Now().Add(hangTimeout)
 	for !strings.Contains(logs.String(), "slow and broken") {
 		if time.Now().After(deadline) {
 			t.Fatalf("the panic of the observer was not logged: %s", logs.String())

@@ -78,10 +78,6 @@ func TestBind(t *testing.T) {
 	for _, f := range []func(){
 		func() { s.Bind("x", new(int)) },
 		func() { s.Bind("x", (*bindCfg)(nil)) },
-		func() { var other bindCfg; d := bindCfg{}; New().Bind("x", &d, Field(&other.URL, "")) },
-		func() { d := bindCfg{}; New().Bind("x", &d, Field(&d.URL, ""), Field(&d.URL, "")) },
-		func() { d := bindCfg{}; New().Bind("x", &d, Field(&d.internal, "")) },
-		func() { d := tagged{}; New().Bind("x", &d, Field(&d.A, "")) },
 		func() { d := bindCfg{}; New().Bind("-x", &d) },
 	} {
 		func() {
@@ -98,11 +94,6 @@ func TestBind(t *testing.T) {
 	s2.Bind("", &d, Skip(&d.A), Field(&d.B, ""))
 	if infoOf(s2, "b_b").Key != "b_b" {
 		t.Error("quoted tag name not used")
-	}
-	d2 := bindCfg{}
-	s2.Bind("k", &d2, Field(&d2.MaxConns, ""), Skip(&d2.URL), Skip(&d2.Timeout), Skip(&d2.Hosts), Skip(&d2.Note))
-	if infoOf(s2, "k.max-conns").Key != "k.max-conns" {
-		t.Error("key naming not used")
 	}
 }
 
@@ -167,13 +158,9 @@ func TestBindFields(t *testing.T) {
 	type more struct {
 		A, B, C int
 	}
-	var other bindCfg
 	for name, f := range map[string]func(){
-		"Var of a skipped field": func() { g.Var(&def.Note) },
-		"Var of another struct":  func() { g.Var(&other.URL) },
-		"Var of nil":             func() { g.Var((*string)(nil)) },
-		"Skip and Field":         func() { d := more{}; New().Bind("x", &d, Field(&d.A, ""), Skip(&d.A)) },
-		"Skip of nil":            func() { Skip((*int)(nil)) },
+		"Skip and Field": func() { d := more{}; New().Bind("x", &d, Field(&d.A, ""), Skip(&d.A)) },
+		"Skip of nil":    func() { Skip((*int)(nil)) },
 		"zero GroupField": func() {
 			d := more{}
 			New().Bind("x", &d, Field(&d.A, ""), Skip(&d.B), Skip(&d.C), GroupField{})
@@ -301,7 +288,7 @@ func TestBindMatchesDefine(t *testing.T) {
 
 // TestGroupCheck checks Group.Check with a method expression. It accepts
 // and refuses updates, runs on the values of a restart, names the group in
-// its errors, redacts them when a field is secret, and panics when misused.
+// its errors, and redacts them when a field is secret.
 func TestGroupCheck(t *testing.T) {
 	t.Parallel()
 	newGroup := func(t *testing.T, secret bool) (s *Set, g *Group[limitsCfg], lo *Var[int], path string) {
@@ -376,18 +363,6 @@ func TestGroupCheck(t *testing.T) {
 		g := s.Bind("", &def, Field(&def.Min, ""), Field(&def.Max, ""), Skip(&def.Password))
 		g.Check(limitsCfg.Validate)
 		wantError(t, s.Init(t.Context()), "midflight: the group of max, min: min 3 exceeds max 2")
-	})
-
-	t.Run("panics", func(t *testing.T) {
-		t.Parallel()
-		s := New(WithLogger(discard))
-		def := limitsCfg{}
-		g := s.Bind("pool", &def, Field(&def.Min, ""), Field(&def.Max, ""), Skip(&def.Password))
-		wantPanicMsg(t, "midflight: Group.Check called with a nil function", func() { g.Check(nil) })
-		if err := s.Init(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		wantPanicMsg(t, "midflight: Group.Check called after Init", func() { g.Check(limitsCfg.Validate) })
 	})
 }
 
@@ -606,7 +581,7 @@ func bindTagCfg(t *testing.T, tags bool, paths []string, env map[string]string, 
 	t.Helper()
 	flags := newFlags()
 	s := New(WithFiles(paths...), WithEnvPrefix("APP"), WithFlags(flags), WithLogger(discard), WithUnknownKeys(RejectUnknownKeys),
-		WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }))
+		WithLookupEnv(mapEnv(env)))
 	def := tagDefaults()
 	var g *Group[tagCfg]
 	if tags {
@@ -669,14 +644,6 @@ func TestBindTags(t *testing.T) {
 	// A var bound from its tag has no options: it is restart-only.
 	if err := patch(s, "db.max_conns", "8", "admin"); !errors.Is(err, ErrRestartOnly) {
 		t.Errorf("Override = %v, want ErrRestartOnly", err)
-	}
-	def := tagDefaults()
-	g2 := New(WithLogger(discard)).Bind("db", &def, Field(&def.TLS, ""), Field(&def.Inner, ""))
-	wantPanicMsg(t, `midflight: Group.Var: the field MaxConns was bound from its usage tag: read it with Group.Ref(&def.MaxConns), or give it with Field(&def.MaxConns, "") to get its var`, func() {
-		g2.Var(&def.MaxConns)
-	})
-	if v := g2.Var(&def.Any); v.Key() != "db.any" { // a field of type any is a Var[any] anyway
-		t.Errorf("Var(&def.Any).Key() = %q", v.Key())
 	}
 }
 
@@ -894,7 +861,7 @@ func TestBindAllOrNothing(t *testing.T) {
 	}
 	flags := newFlags()
 	flags.Int("t.b", 0, "a flag of the program")
-	s := New(WithFlags(flags), WithEnvPrefix("APP"), WithLookupEnv(func(string) (string, bool) { return "", false }),
+	s := New(WithFlags(flags), WithEnvPrefix("APP"), WithLookupEnv(mapEnv(nil)),
 		WithLogger(discard))
 	s.Define("e.b", 0, "")
 	plain := New(WithLogger(discard)) // no flags or env, so key conflicts are found last

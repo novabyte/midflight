@@ -15,26 +15,6 @@ import (
 	"time"
 )
 
-// cancelTimeout bounds how long a cancelled Init or Reload may take to
-// return. It must return at once, not when the update or read it stopped
-// waiting for ends.
-const cancelTimeout = 10 * time.Second
-
-// returnsPromptly calls fn on another goroutine and returns its error,
-// failing t if fn has not returned within cancelTimeout.
-func returnsPromptly(t *testing.T, what string, fn func() error) error {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(cancelTimeout):
-		t.Fatalf("%s did not return once its context was cancelled", what)
-		return nil
-	}
-}
-
 // wantCanceled fails t unless err wraps context.Canceled and has msg, the
 // message of an Init or Reload that stopped.
 func wantCanceled(t *testing.T, err error, msg string) {
@@ -43,77 +23,6 @@ func wantCanceled(t *testing.T, err error, msg string) {
 		t.Fatalf("got %v, want an error that wraps context.Canceled", err)
 	}
 	wantError(t, err, msg, "context canceled")
-}
-
-// blockingFS is a file system whose reads hang between block and release,
-// as on a stalled network file system. It counts the files closed.
-type blockingFS struct {
-	files fstest.MapFS
-
-	mu      sync.Mutex
-	blocked chan struct{} // closed by release; nil while reads do not block
-	entered chan struct{} // receives once per read that blocks
-	closed  int
-}
-
-// block makes the reads that follow hang until release.
-func (b *blockingFS) block() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.blocked, b.entered = make(chan struct{}), make(chan struct{}, 16)
-}
-
-// release ends the hanging reads and lets the next ones read at once.
-func (b *blockingFS) release() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.blocked != nil {
-		close(b.blocked)
-		b.blocked = nil
-	}
-}
-
-func (b *blockingFS) Stat(name string) (fs.FileInfo, error) { return b.files.Stat(name) }
-
-func (b *blockingFS) Open(name string) (fs.File, error) {
-	f, err := b.files.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return &blockingFile{File: f, fsys: b, blocked: b.blocked, entered: b.entered}, nil
-}
-
-// closedFiles returns the number of files closed.
-func (b *blockingFS) closedFiles() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.closed
-}
-
-// A blockingFile is a file of a blockingFS. If blocked is not nil, its reads
-// hang until blocked is closed.
-type blockingFile struct {
-	fs.File
-	fsys    *blockingFS
-	blocked chan struct{}
-	entered chan struct{}
-}
-
-func (f *blockingFile) Read(p []byte) (int, error) {
-	if f.blocked != nil {
-		f.entered <- struct{}{}
-		<-f.blocked
-	}
-	return f.File.Read(p)
-}
-
-func (f *blockingFile) Close() error {
-	f.fsys.mu.Lock()
-	f.fsys.closed++
-	f.fsys.mu.Unlock()
-	return f.File.Close()
 }
 
 // TestCancelWaitForLock checks that Init and Reload, which read the files
@@ -177,7 +86,7 @@ func TestCancelWaitForLock(t *testing.T) {
 		<-entered
 		ctx, cancel := context.WithCancel(t.Context())
 		onRead.Store(&cancel)
-		err := returnsPromptly(t, "Init", func() error { return s.Init(ctx) })
+		err := mustReturn(t, "Init", func() error { return s.Init(ctx) })
 		onRead.Store(nil)
 		wantCanceled(t, err, "midflight: Init stopped before applying the sources")
 		close(release)
@@ -224,7 +133,7 @@ func TestCancelWaitForLock(t *testing.T) {
 		<-entered
 		ctx, cancel := context.WithCancel(t.Context())
 		onRead.Store(&cancel)
-		err := returnsPromptly(t, "Reload", func() error { return s.Reload(ctx) })
+		err := mustReturn(t, "Reload", func() error { return s.Reload(ctx) })
 		onRead.Store(nil)
 		wantCanceled(t, err, "midflight: Reload stopped before applying the sources")
 		close(release)
@@ -259,7 +168,7 @@ func TestCancelHungRead(t *testing.T) {
 	for _, what := range []string{"Init", "Reload"} {
 		t.Run(what, func(t *testing.T) {
 			t.Parallel()
-			fsys := &blockingFS{files: fstest.MapFS{
+			fsys := &hangFS{files: fstest.MapFS{
 				"a.yaml": {Data: []byte("a: 1\n")},
 				"b.yaml": {Data: []byte("b: 2\n")},
 			}}
@@ -273,15 +182,14 @@ func TestCancelHungRead(t *testing.T) {
 				if err := s.Init(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				fsys.files["a.yaml"].Data = []byte("a: 10\n")
+				fsys.set("a.yaml", "a: 10\n")
 				call = s.Reload
 			}
-			fsys.block()
-			entered := fsys.entered
+			entered := fsys.hang()
 			defer fsys.release()
 			ctx, cancel := context.WithCancel(t.Context())
 			go func() { <-entered; cancel() }()
-			err := returnsPromptly(t, what, func() error { return call(ctx) })
+			err := mustReturn(t, what, func() error { return call(ctx) })
 			wantCanceled(t, err, "midflight: "+what+" stopped while reading the sources")
 			if what == "Init" {
 				wantValue(t, a, 0, SourceDefault)
@@ -291,7 +199,7 @@ func TestCancelHungRead(t *testing.T) {
 				wantValue(t, b, 2, SourceFile)
 			}
 			// updateMu is free.
-			err = returnsPromptly(t, "Override", func() error { return c.Override(context.Background(), 3, "admin") })
+			err = mustReturn(t, "Override", func() error { return c.Override(context.Background(), 3, "admin") })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,7 +216,7 @@ func TestCancelHungRead(t *testing.T) {
 			}
 			closed := fsys.closedFiles()
 			fsys.release()
-			deadline := time.Now().Add(cancelTimeout)
+			deadline := time.Now().Add(hangTimeout)
 			for fsys.closedFiles() == closed {
 				if time.Now().After(deadline) {
 					t.Fatal("the abandoned read did not close its file")

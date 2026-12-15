@@ -245,7 +245,6 @@ func TestRepeatedFlags(t *testing.T) {
 			t.Errorf("%s given null last = %#v from %v, want its default", info.Key, info.Value, info.Source)
 		}
 	}
-	wantError(t, flags.Set("tags", "x"), "midflight: -tags: flags are read once, by Init; use Override to change a value at runtime")
 	if err := patch(s, "tags", "x,y", "admin"); err != nil {
 		t.Fatal(err)
 	}

@@ -768,10 +768,11 @@ func TestUpdateReentrant(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	reentryWithin(t, "Update", func() {
+	mustReturn(t, "Update", func() error {
 		if err := s.Update(context.Background(), "admin", func(tx *Tx) error { tx.Override(c, 2); return nil }); err != nil {
 			t.Error(err)
 		}
+		return nil
 	})
 	if len(inner) != 1 {
 		t.Fatalf("inner updates %v, want 1", inner)
@@ -797,10 +798,11 @@ func TestUpdateReentrant(t *testing.T) {
 	if err := s.Update(t.Context(), "admin", func(tx *Tx) error { tx.Override(b, 5); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	reentryWithin(t, "Update by an observer", func() {
+	mustReturn(t, "Update by an observer", func() error {
 		if err := <-errs; err != nil {
 			t.Error(err)
 		}
+		return nil
 	})
 	syncSet(t, s)
 	wantValue(t, a, 5, SourceOverride)

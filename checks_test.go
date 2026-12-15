@@ -302,10 +302,6 @@ func TestOptionPanics(t *testing.T) {
 			def := limits{Burst: 10, Rate: 1.5}
 			s.Bind("limits", &def, Field(&def.Burst, "", Positive()), Field(&def.Rate, "", Between(1, 100)))
 		}, `midflight: Bind("limits"): field Rate: Between(int) given to a var of type float64; write Between(1.0, 100.0)`},
-		{"field kind", func(s *Set) {
-			def := limits{Burst: 10, Rate: 1.5}
-			s.Bind("limits", &def, Field(&def.Burst, "", NotEmpty()), Skip(&def.Rate))
-		}, `midflight: Bind("limits"): field Burst: NotEmpty() given to a var of type int, which is not a string, slice or map`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -293,39 +293,6 @@ level=WARN msg="midflight: unknown environment variable, ignored" var=UE_TYPO
 	}
 }
 
-// TestPanicLogs checks the Error record of the panic of an observer
-// after Init, with its key, origin and stack.
-func TestPanicLogs(t *testing.T) {
-	t.Parallel()
-	var logs syncBuffer
-	path := writeFile(t, "a: 1\n")
-	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
-	a := s.Define("a", 0, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	a.Observe(context.Background(), func(c Change[int]) {
-		if c.Value == 2 {
-			panic("observer bug")
-		}
-	})
-	if err := a.Override(t.Context(), 2, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	syncSet(t, s) // else the observer may get only the value of the clear
-	if err := a.ClearOverride(t.Context(), "admin"); err != nil {
-		t.Fatal(err)
-	}
-	syncSet(t, s)
-	want := `level=ERROR msg="midflight: observer panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: observer bug" stack="goroutine `
-	if !strings.Contains(logs.String(), want) {
-		t.Errorf("no record %s in\n%s", want, logs.String())
-	}
-	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
-		t.Errorf("%d Error records, want 1:\n%s", n, logs.String())
-	}
-}
-
 // marshalBug is a text value whose MarshalText panics for the text "bug".
 type marshalBug string
 

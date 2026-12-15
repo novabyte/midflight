@@ -435,23 +435,22 @@ func setFile(fsys fstest.MapFS, name, content string) {
 	fsys[name] = &fstest.MapFile{Data: []byte(content)}
 }
 
-// reentryTimeout bounds the calls that used to deadlock, so a regression
-// fails a test instead of hanging the suite.
-const reentryTimeout = 10 * time.Second
+// hangTimeout bounds how long a test waits for a call or an event that
+// should come promptly, so one that blocks or deadlocks fails the test
+// instead of hanging the suite.
+const hangTimeout = 10 * time.Second
 
-// reentryWithin calls fn in a goroutine and fails the test if fn does not
-// return within reentryTimeout, as when it deadlocks. fn must not call
-// t.Fatal.
-func reentryWithin(t *testing.T, what string, fn func()) {
+// mustReturn calls fn on another goroutine and returns its error. It fails
+// t if fn has not returned within hangTimeout. fn must not call t.Fatal.
+func mustReturn(t *testing.T, what string, fn func() error) error {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fn()
-	}()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
 	select {
-	case <-done:
-	case <-time.After(reentryTimeout):
-		t.Fatalf("%s did not return within %v: deadlock", what, reentryTimeout)
+	case err := <-done:
+		return err
+	case <-time.After(hangTimeout):
+		t.Fatalf("%s did not return within %v", what, hangTimeout)
+		return nil
 	}
 }

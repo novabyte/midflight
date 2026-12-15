@@ -59,10 +59,11 @@ func TestReentrantWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	armed.Store(true)
-	reentryWithin(t, "Override", func() {
+	mustReturn(t, "Override", func() error {
 		if err := a.Override(t.Context(), 1, "admin"); err != nil {
 			t.Errorf("the override that runs the check: %v", err)
 		}
+		return nil
 	})
 	armed.Store(false)
 	if len(got) != 4 {
@@ -101,11 +102,7 @@ func TestReentrantUnlocked(t *testing.T) {
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	var err error
-	reentryWithin(t, "Override", func() {
-		err = x.Override(context.Background(), 7, "admin")
-	})
-	if err != nil {
+	if err := mustReturn(t, "Override", func() error { return x.Override(context.Background(), 7, "admin") }); err != nil {
 		t.Fatalf("Override: %v", err)
 	}
 	if len(inner) != 1 || inner[0] != nil {
@@ -136,11 +133,7 @@ func TestReentrantConcurrent(t *testing.T) {
 	}
 	errA, errB := make(chan error, 1), make(chan error, 1)
 	go func() { errA <- a.Override(context.Background(), 1, "first") }()
-	select {
-	case <-entered:
-	case <-time.After(reentryTimeout):
-		t.Fatal("the check did not run")
-	}
+	waitFor(t, "the check", entered)
 	go func() { errB <- b.Override(context.Background(), 2, "second") }()
 	select {
 	case err := <-errB:
@@ -149,13 +142,8 @@ func TestReentrantConcurrent(t *testing.T) {
 	}
 	close(release)
 	for _, ch := range []chan error{errA, errB} {
-		select {
-		case err := <-ch:
-			if err != nil {
-				t.Errorf("Override: %v", err)
-			}
-		case <-time.After(reentryTimeout):
-			t.Fatal("Override did not return: deadlock")
+		if err := mustReturn(t, "Override", func() error { return <-ch }); err != nil {
+			t.Errorf("Override: %v", err)
 		}
 	}
 	wantValue(t, a, 1, SourceOverride)
@@ -184,9 +172,7 @@ func TestReentrantRead(t *testing.T) {
 	}
 	fsys.set("c.yaml", &fstest.MapFile{Data: []byte("checked: 2\n")})
 	armed.Store(true)
-	var err error
-	reentryWithin(t, "Reload", func() { err = s.Reload(t.Context()) })
-	if err != nil {
+	if err := mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	if !fired.Load() {

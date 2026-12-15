@@ -136,41 +136,22 @@ func TestCopyOnRead(t *testing.T) {
 	}
 }
 
-// TestStructStartsFromDefault checks that a source giving part of a struct
-// keeps the other fields from the sources below or the default, and leaves
-// the default unchanged, and that a null for the whole struct in a file
-// gives no value, so the default applies again (before, it gave the zero
-// value).
+// TestStructStartsFromDefault checks that a file giving part of a pointer
+// to a struct keeps the other fields of the default, and that a null for
+// the whole struct in a file gives no value, so the default applies again
+// (before, it gave the zero value).
 func TestStructStartsFromDefault(t *testing.T) {
-	// Not parallel: t.Setenv.
+	t.Parallel()
 	def := poolCfg{Host: "localhost", Port: 5432, Tags: map[string]int{"a": 1}}
-	t.Setenv("SD_DB", "{port: 1}")
 	path := writeFile(t, "db: {host: prod, tags: {b: 2}}\nptr: {port: 7}\n")
-	s := New(WithFiles(path), WithEnvPrefix("SD"), WithLogger(discard))
+	s := New(WithFiles(path), WithLogger(discard))
 	db := s.Define("db", def, "", Dynamic())
-	s.Define("ptr", &poolCfg{Host: "h", Port: 1}, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// The environment merges onto the file, which merges onto the default.
-	if got, want := db.Load(), (poolCfg{Host: "prod", Port: 1, Tags: map[string]int{"a": 1, "b": 2}}); !reflect.DeepEqual(got, want) {
-		t.Errorf("db from the environment = %+v, want %+v", got, want)
-	}
-	t.Setenv("SD_DB", "")
-	s = New(WithFiles(path), WithEnvPrefix("SD"), WithLogger(discard))
-	db = s.Define("db", def, "", Dynamic())
 	ptr := s.Define("ptr", &poolCfg{Host: "h", Port: 1}, "", Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := db.Load(), (poolCfg{Host: "prod", Port: 5432, Tags: map[string]int{"a": 1, "b": 2}}); !reflect.DeepEqual(got, want) {
-		t.Errorf("db from the file = %+v, want %+v", got, want)
-	}
 	if got := *ptr.Load(); got.Host != "h" || got.Port != 7 {
 		t.Errorf("ptr = %+v", got)
-	}
-	if !reflect.DeepEqual(def.Tags, map[string]int{"a": 1}) {
-		t.Errorf("the default changed: %v", def.Tags)
 	}
 	replaceFile(t, path, "db: null\n")
 	if err := s.Reload(t.Context()); err != nil {

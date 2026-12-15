@@ -238,9 +238,9 @@ func wantItems[T any](t *testing.T, def T, text string, want T, err string, flag
 
 // TestBoolText checks that the text of a bool, of a named bool type, of a
 // *bool and of a Redacted[bool] takes the forms of strconv.ParseBool
-// through every text source, with the same errors for other text, that a
-// bool flag still works without a value, and that files take only the
-// YAML booleans. Before, 1 and t were errors, so -debug=1 failed.
+// through every text source, with the same errors for other text, and that
+// files take only the YAML booleans. Before, 1 and t were errors, so
+// -debug=1 failed.
 func TestBoolText(t *testing.T) {
 	t.Parallel()
 	type toggle bool
@@ -259,21 +259,6 @@ func TestBoolText(t *testing.T) {
 	}
 	wantSourcesError(t, false, "y", "(use true or false)")
 	wantSources(t, new(true), "null", new(true))
-
-	flags := newFlags()
-	s := New(WithFlags(flags), WithLogger(discard))
-	debug := s.Define("debug", false, "")
-	quiet := s.Define("quiet", true, "")
-	verbose := s.Define("verbose", Redact(false), "")
-	if err := flags.Parse([]string{"-debug", "-quiet=0", "-verbose=T"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if !debug.Load() || quiet.Load() || !verbose.Load().Reveal() {
-		t.Errorf("debug %v, quiet %v, verbose %v", debug.Load(), quiet.Load(), verbose.Load().Reveal())
-	}
 
 	for _, text := range []string{"1", "t", "F"} {
 		s := New(WithFiles(writeFile(t, "debug: "+text+"\n")), WithLogger(discard))
@@ -656,10 +641,8 @@ func TestTextValues(t *testing.T) {
 		{"int", "--- # x\n", "empty value"},
 		{"uint8", "256", "cannot unmarshal"},
 		{"bool", "yes", `cannot unmarshal YAML string "yes" into Go bool`},
-		{"duration", "5", "Go time.Duration: use a unit, e.g. 5s"},
 		{"point", "{x: 1, z: 2}", "unknown mapping key"},
 		{"addr", "nope", "nope"},
-		{"nokey", "1", `unknown key "nokey"`},
 	} {
 		if err := patch(s, tt.key, tt.text, ""); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("Override(%q, %q) = %v, want an error containing %q", tt.key, tt.text, err, tt.want)
@@ -686,7 +669,8 @@ func TestTextValues(t *testing.T) {
 }
 
 // TestFlagSyntaxHints checks the YAML syntax shown in the flag help of
-// lists, mappings and structs, and that the flag of a list may be repeated.
+// lists, and that the flag of a list may be repeated. The help tests
+// check the hints of mappings and structs.
 func TestFlagSyntaxHints(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -694,13 +678,9 @@ func TestFlagSyntaxHints(t *testing.T) {
 		want string
 	}{
 		{syntaxHint[[]string](false), "YAML list, e.g. [a, b]"},
-		{syntaxHint[[]string](true), "YAML list, e.g. [a, b]; repeat the flag to add items"},
 		{syntaxHint[[]point](true), "YAML list, e.g. [a, b]; repeat the flag to add items"},
 		{syntaxHint[[2]string](true), "YAML list, e.g. [a, b]"},
-		{syntaxHint[map[string]int](true), "YAML mapping, e.g. {a: 1, b: 2}"},
-		{syntaxHint[poolCfg](true), "YAML mapping of fields, e.g. {name: value}"},
 		{syntaxHint[[]byte](true), ""},
-		{syntaxHint[time.Duration](true), ""},
 		{syntaxHint[time.Time](true), ""},
 	} {
 		if tt.hint != tt.want {

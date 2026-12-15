@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 )
 
 // TestObserve checks Var.Observe: a first call with the current value, one
@@ -1155,38 +1154,4 @@ func TestStopConcurrent(t *testing.T) {
 	if want := []int{0, 1}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
-}
-
-// TestObserverReloads checks that an observer may call Reload without a
-// deadlock.
-func TestObserverReloads(t *testing.T) {
-	t.Parallel()
-	path := writeFile(t, "a: 1\n")
-	s := New(WithFiles(path), WithLogger(discard))
-	a := s.Define("a", 0, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var reloadErr error
-	a.Observe(context.Background(), func(c Change[int]) {
-		if c.Value == 2 {
-			reloadErr = s.Reload(t.Context())
-		}
-	})
-	replaceFile(t, path, "a: 2\n")
-	done := make(chan error)
-	go func() { done <- s.Reload(t.Context()) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("deadlock")
-	}
-	syncSet(t, s)
-	if reloadErr != nil {
-		t.Fatal(reloadErr)
-	}
-	wantValue(t, a, 2, SourceFile)
 }

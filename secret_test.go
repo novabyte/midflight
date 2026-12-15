@@ -95,7 +95,7 @@ func TestSetCheckSecretRead(t *testing.T) {
 
 // TestSecretChecks checks that the errors of a failed check of a secret var,
 // from a file, the environment or an override, and its printed forms and
-// logs never show the value.
+// logs never show the value. The var itself logs as [redacted].
 func TestSecretChecks(t *testing.T) {
 	// Not parallel: t.Setenv.
 	var logs bytes.Buffer
@@ -118,6 +118,7 @@ func TestSecretChecks(t *testing.T) {
 		}
 	}
 	pin.Override(t.Context(), 4242, "")
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("logged", "pin", pin)
 	for _, got := range []string{fmt.Sprint(pin), fmt.Sprintf("%v %+v %s %#v", pin, pin, pin, pin), logs.String()} {
 		if got = withoutPath(got, path); strings.Contains(got, "4242") || strings.Contains(got, "123456") {
 			t.Errorf("secret shown: %s", got)
@@ -125,6 +126,9 @@ func TestSecretChecks(t *testing.T) {
 	}
 	if got, want := fmt.Sprintf("%#v", pin), `midflight.Var[int]{"pin": [redacted]}`; got != want {
 		t.Errorf("%%#v = %s, want %s", got, want)
+	}
+	if got := logs.String(); !strings.Contains(got, "msg=logged pin=[redacted]\n") {
+		t.Errorf("logs:\n%s\nwant the var logged as pin=[redacted]", got)
 	}
 }
 
@@ -242,51 +246,5 @@ func TestSecretMerged(t *testing.T) {
 	}
 	if got := logs.String(); strings.Contains(got, "s3cret") {
 		t.Errorf("secret shown in the logs:\n%s", got)
-	}
-}
-
-// TestSecret checks that a secret var's value stays out of errors, Info,
-// String and logs, while Load returns it.
-func TestSecret(t *testing.T) {
-	// Not parallel: t.Setenv.
-	var logs bytes.Buffer
-	t.Setenv("TEST_TOKEN", "s3cret-env")
-	t.Setenv("TEST_PIN", "s3cret-pin")
-	newSet := func(opts ...Option) (*Set, *Var[string]) {
-		s := New(append(opts, WithEnvPrefix("TEST"), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))...)
-		token := s.Define("token", "", "", Secret(), Dynamic())
-		s.Define("pin", 0, "", Secret(), Dynamic())
-		return s, token
-	}
-	s, _ := newSet()
-	err := s.Init(t.Context())
-	wantError(t, err, "midflight: $TEST_PIN: pin: invalid value for pin (redacted)")
-	path := writeFile(t, "pin: s3cret-file\n")
-	s, _ = newSet(WithFiles(path))
-	err = s.Init(t.Context())
-	wantError(t, err, "midflight: "+path+":1:6: pin: invalid value for pin (redacted)")
-	if strings.Contains(err.Error(), "s3cret") {
-		t.Errorf("error shows the secret: %v", err)
-	}
-	t.Setenv("TEST_PIN", "")
-	s, token := newSet()
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := token.Load(); got != "s3cret-env" {
-		t.Errorf("token = %q", got)
-	}
-	if got := fmt.Sprint(token); got != "[redacted]" {
-		t.Errorf("Sprint = %q", got)
-	}
-	if info := infoOf(s, "token"); info.Value != nil || !info.Secret || info.Source != SourceEnv {
-		t.Errorf("info = %+v", info)
-	}
-	if info := token.Info(); info.Value != nil || !info.Secret {
-		t.Errorf("Var.Info = %+v", info)
-	}
-	slog.New(slog.NewTextHandler(&logs, nil)).Info("logged", "token", token)
-	if strings.Contains(logs.String(), "s3cret") || !strings.Contains(logs.String(), "token=[redacted]") {
-		t.Errorf("logs show the secret or no change:\n%s", logs.String())
 	}
 }

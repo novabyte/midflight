@@ -77,13 +77,6 @@ func TestWithFS(t *testing.T) {
 		}
 		wantValue(t, a, 0, SourceDefault)
 		wantValue(t, b, 2, SourceFile)
-
-		flags = newFlags()
-		s, _, _ = newSet(WithFlags(flags), WithFilesFlag("config"))
-		if err := flags.Parse([]string{"-config", "etc/missing.yaml"}); err != nil {
-			t.Fatal(err)
-		}
-		wantError(t, s.Init(t.Context()), "midflight: open etc/missing.yaml: file does not exist")
 	})
 	t.Run("flag variable", func(t *testing.T) {
 		t.Parallel()

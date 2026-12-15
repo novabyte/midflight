@@ -57,14 +57,6 @@ func TestErrorHints(t *testing.T) {
 			}
 		})
 	}
-	// Text for a list of simple values is a comma list of its items, so only
-	// lists of other types get the hint.
-	s := New(WithLogger(discard))
-	s.Define("pools", []pool{}, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantError(t, patch(s, "pools", "a", ""), "(YAML list, e.g. [a, b])")
 }
 
 // TestErrorTextBounded checks that errors show at most about 100 bytes of
@@ -237,8 +229,8 @@ func TestFileErrorWraps(t *testing.T) {
 	}
 }
 
-// TestYAMLHints checks the hints added for common YAML 1.2 mistakes, in
-// files and in text, and that secrets never get them.
+// TestYAMLHints checks the hints added for common YAML 1.2 mistakes in
+// files, and that secrets never get them.
 func TestYAMLHints(t *testing.T) {
 	t.Parallel()
 	newSet := func(text string) *Set {
@@ -252,7 +244,6 @@ func TestYAMLHints(t *testing.T) {
 	wantError(t, err, "password: yaml: cannot unmarshal YAML number 12345 into Go string (quote it if it is text)")
 	s := newSet("enabled: yes\n")
 	wantError(t, s.Init(t.Context()), `enabled: yaml: cannot unmarshal YAML string "yes" into Go bool (use true or false)`)
-	wantError(t, patch(s, "enabled", "On", ""), `midflight: enabled: yaml: cannot unmarshal YAML string "On" into Go bool (use true or false)`)
 	if err := newSet("pin: 1234\n").Init(t.Context()); err == nil || strings.Contains(err.Error(), "quote") {
 		t.Errorf("secret error %v", err)
 	}

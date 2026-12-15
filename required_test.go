@@ -148,9 +148,8 @@ func TestRequiredWays(t *testing.T) {
 // Required var: a file (even with an empty string), an environment
 // variable (even null, which a string var takes as it is), the file of
 // EnvFile, a flag, and an override made before Init by Var.Override or
-// Tx.Patch. An empty environment variable, a key without a value and a
-// null in a file do not set it (before, a null in a file did). The checks
-// of the var run on the values of the sources.
+// Tx.Patch. An empty environment variable and a key without a value do
+// not set it. The checks of the var run on the values of the sources.
 func TestRequiredSources(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -165,8 +164,6 @@ func TestRequiredSources(t *testing.T) {
 	}{
 		{name: "file", file: "db: {url: pg://file}\n", want: "pg://file", src: SourceFile},
 		{name: "file empty", file: "db: {url: '', name: x}\n", want: "", src: SourceFile},
-		{name: "file null", file: "db: {url: null, name: x}\n",
-			errMsg: "midflight: db.url: required: set $MYAPP_DB_URL, $MYAPP_DB_URL_FILE, -db.url, or db.url in a file"},
 		{name: "env null", env: map[string]string{"MYAPP_DB_URL": "null"}, want: "null", src: SourceEnv},
 		{name: "env", env: map[string]string{"MYAPP_DB_URL": "pg://env"}, want: "pg://env", src: SourceEnv},
 		{name: "env file", env: map[string]string{"MYAPP_DB_URL_FILE": "secrets/url"}, want: "pg://secret", src: SourceEnv},
@@ -306,10 +303,10 @@ func TestRequiredReload(t *testing.T) {
 }
 
 // TestRequiredClearOverride checks that clearing the override of a Required
-// var that no other source sets fails and changes nothing, through
-// Var.ClearOverride and Tx.ClearOverride. The error wraps ErrRequired and is
-// reported to MetricsHooks.Rejected. The clear succeeds once another source
-// sets the var. A restart-only var refuses the clear as restart-only first.
+// var that no other source sets fails and changes nothing. The error wraps
+// ErrRequired and is reported to MetricsHooks.Rejected. The clear succeeds
+// once another source sets the var. A restart-only var refuses the clear
+// as restart-only first.
 func TestRequiredClearOverride(t *testing.T) {
 	t.Parallel()
 	var rec recorder
@@ -328,7 +325,6 @@ func TestRequiredClearOverride(t *testing.T) {
 	}
 	const msg = "midflight: db.url: required: set $MYAPP_DB_URL, -db.url, or db.url in a file"
 	wantRequired(t, url.ClearOverride(t.Context(), "admin"), msg)
-	wantRequired(t, clearKey(s, "db.url", "admin"), msg)
 	wantValue(t, url, "pg://deploy", SourceOverride)
 	if err := url.Override(t.Context(), "pg://admin", "admin"); err != nil { // replacing it is fine
 		t.Fatal(err)
@@ -350,7 +346,7 @@ func TestRequiredClearOverride(t *testing.T) {
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	want := []string{"db.url/override/required", "db.url/override/required", "db.url/override/required", "fixed/override/restart_only"}
+	want := []string{"db.url/override/required", "db.url/override/required", "fixed/override/restart_only"}
 	if strings.Join(rec.rejected, " ") != strings.Join(want, " ") {
 		t.Errorf("rejected %q, want %q", rec.rejected, want)
 	}

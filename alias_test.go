@@ -83,7 +83,7 @@ func TestAliasSources(t *testing.T) {
 	env := map[string]string{"APP_OLD_A": "1", "APP_OLD_B": "2", "APP_NEW_B": "3", "APP_OLD_C": "4", "PORT": "5", "APP_OLD_LIST": "x"}
 	flags := newFlags()
 	s := New(WithEnvPrefix("APP"), WithFlags(flags), WithLogger(discard),
-		WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }))
+		WithLookupEnv(mapEnv(env)))
 	a := s.Define("new.a", 0, "", Alias("old.a"))
 	b := s.Define("new.b", 0, "", Alias("old.b"))
 	c := s.Define("new.c", 0, "", Alias("old.x"), Alias("old.c"), EnvVar("PORT"))
@@ -261,7 +261,7 @@ func TestEnvFile(t *testing.T) {
 	}
 	path := writeFile(t, "creds: {user: u}\nplain: {user: u}\n")
 	s := New(WithFiles(path), WithEnvPrefix("APP"), WithMaxFileSize(64), WithLogger(discard),
-		WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }))
+		WithLookupEnv(mapEnv(env)))
 	password := s.Define("password", "", "", Secret(), EnvFile())
 	crlf := s.Define("crlf", "", "", EnvFile())
 	two := s.Define("two", "", "", EnvFile())

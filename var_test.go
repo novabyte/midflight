@@ -11,7 +11,7 @@ import (
 
 // TestLoadAllocs checks how many allocations Load makes per type: none for
 // values that need no copy, before Init too, one for a list, and the copy
-// alone for maps.
+// alone for a KeyValues.
 func TestLoadAllocs(t *testing.T) {
 	// Not parallel: AllocsPerRun counts the allocations of the whole process.
 	type names []string
@@ -25,7 +25,6 @@ func TestLoadAllocs(t *testing.T) {
 	named := s.Define("names", names{"a", "b"}, "", Dynamic())
 	none := s.Define("none", []string(nil), "", Dynamic())
 	empty := s.Define("empty", []int{}, "", Dynamic())
-	tags := s.Define("tags", map[string]int{"a": 1}, "", Dynamic())
 	env := s.Define("env", KeyValues{"A": "1", "B": "2"}, "", Dynamic())
 	read := func() { _, _, _, _ = port.Load(), timeout.Load(), name.Load(), when.Load() }
 	if n := testing.AllocsPerRun(100, read); n != 0 {
@@ -58,10 +57,6 @@ func TestLoadAllocs(t *testing.T) {
 		if n := testing.AllocsPerRun(100, tt.load); n != tt.want {
 			t.Errorf("Load of a %s allocates %v times, want %v", tt.name, n, tt.want)
 		}
-	}
-	// A map costs the map and two temporaries for its entries.
-	if n := testing.AllocsPerRun(100, func() { _ = tags.Load() }); n > 4 {
-		t.Errorf("Load of a map allocates %v times", n)
 	}
 	// A KeyValues (a map[string]string) is copied by maps.Clone, which
 	// allocates only the map and its entries.

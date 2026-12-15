@@ -43,32 +43,17 @@ func TestNamedPipe(t *testing.T) {
 	if err := os.Rename(fifo, path); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, within(t, "Reload", func() error { return s.Reload(t.Context()) }), "midflight: "+path+": not a regular file")
+	wantError(t, mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }), "midflight: "+path+": not a regular file")
 	ctx, cancel := context.WithCancel(context.Background())
 	run := make(chan error, 1)
 	go func() { run <- s.Run(ctx, Watch(10*time.Millisecond)) }()
 	time.Sleep(100 * time.Millisecond)
 	cancel()
-	if err := within(t, "Run", func() error { return <-run }); err != nil {
+	if err := mustReturn(t, "Run", func() error { return <-run }); err != nil {
 		t.Errorf("Run: %v", err)
 	}
 	if st := s.Status(); st.OK() {
 		t.Errorf("status %+v", st)
-	}
-}
-
-// within returns the result of fn, and fails the test if fn takes more
-// than 10s, as when it blocks.
-func within(t *testing.T, what string, fn func() error) error {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(10 * time.Second):
-		t.Fatalf("%s blocked", what)
-		return nil
 	}
 }
 
@@ -105,7 +90,7 @@ func TestPipeReadOnce(t *testing.T) {
 	s := New(WithFiles(other, path), WithLogger(discard), WithMetricsHooks(rec.metrics()))
 	n := s.Define("n", 0, "", Dynamic())
 	m := s.Define("m", map[string]int(nil), "", Dynamic())
-	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantM := map[string]int{"a": 1, "b": 2}
@@ -117,7 +102,7 @@ func TestPipeReadOnce(t *testing.T) {
 	}
 	r.Close() // gone, or another file once its descriptor is reused
 	for i := range 2 {
-		if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
+		if err := mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 			t.Fatalf("Reload %d: %v", i, err)
 		}
 		if n.Load() != 1 || !reflect.DeepEqual(m.Load(), wantM) {
@@ -149,7 +134,7 @@ func TestPipeReadOnce(t *testing.T) {
 
 	s = New(WithFiles("/dev/null"), WithLogger(discard))
 	n = s.Define("n", 7, "")
-	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Reload(t.Context()); err != nil || n.Load() != 7 {
@@ -169,7 +154,7 @@ func TestPipeLimits(t *testing.T) {
 	s.Define("n", 0, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	err := within(t, "Init", func() error { return s.Init(ctx) })
+	err := mustReturn(t, "Init", func() error { return s.Init(ctx) })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Init: %v, want the error of its context", err)
 	}
@@ -182,13 +167,13 @@ func TestPipeLimits(t *testing.T) {
 	w.Close()
 	s = New(WithFiles(path), WithMaxFileSize(64), WithLogger(discard))
 	s.Define("n", 0, "")
-	wantError(t, within(t, "Init", func() error { return s.Init(t.Context()) }), "midflight: "+path+": file larger than 64 bytes")
+	wantError(t, mustReturn(t, "Init", func() error { return s.Init(t.Context()) }), "midflight: "+path+": file larger than 64 bytes")
 
 	path, _, w = pipePath(t)
 	w.Close()
 	s = New(WithFiles(path), WithLogger(discard))
 	n := s.Define("n", 7, "")
-	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil || n.Load() != 7 {
+	if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil || n.Load() != 7 {
 		t.Errorf("Init with an empty pipe and no writer: %v, n = %d", err, n.Load())
 	}
 }
@@ -282,7 +267,7 @@ func TestNamedPipeWriter(t *testing.T) {
 			if tt.delay == 0 {
 				time.Sleep(20 * time.Millisecond) // most likely in its open, waiting for a reader
 			}
-			if err := within(t, "Init", func() error { return s.Init(tt.ctx(t)) }); err != nil {
+			if err := mustReturn(t, "Init", func() error { return s.Init(tt.ctx(t)) }); err != nil {
 				t.Fatal(err)
 			}
 			if took := time.Since(start); took < tt.delay {
@@ -295,7 +280,7 @@ func TestNamedPipeWriter(t *testing.T) {
 			}
 			wantValue(t, n, 1, SourceFile)
 			wantValue(t, m, 2, SourceFile)
-			if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
+			if err := mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 				t.Fatal(err)
 			}
 			wantValue(t, m, 2, SourceFile) // read once
@@ -315,13 +300,13 @@ func TestNamedPipeNoWriter(t *testing.T) {
 	n := s.Define("n", 7, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if err := within(t, "Init", func() error { return s.Init(ctx) }); !errors.Is(err, context.DeadlineExceeded) {
+	if err := mustReturn(t, "Init", func() error { return s.Init(ctx) }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Init: %v, want the error of its context", err)
 	}
 	wantValue(t, n, 7, SourceDefault)
 	wakeReaders(t, fifo)
 	wrote := writeFIFO(t, fifo, "n: 1\n", 0) // waits for the reader of Reload
-	if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantWritten(t, wrote)
@@ -394,12 +379,12 @@ func TestPipeFSAndEnvFile(t *testing.T) {
 	wrote := writeFIFO(t, fifo, "n: 1\n", 0)
 	s := New(WithFS(os.DirFS(filepath.Dir(fifo))), WithFiles(filepath.Base(fifo)), WithLogger(discard))
 	n := s.Define("n", 7, "", Dynamic())
-	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantWritten(t, wrote)
 	wantValue(t, n, 1, SourceFile)
-	if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, n, 1, SourceFile)
@@ -408,7 +393,7 @@ func TestPipeFSAndEnvFile(t *testing.T) {
 	wrote = writeFIFO(t, fifo, "t0ken\n", 0)
 	s = New(WithEnvPrefix("APP"), WithLookupEnv(mapEnv(map[string]string{"APP_TOKEN_FILE": fifo})), WithLogger(discard))
 	token := s.Define("token", "", "", Secret(), EnvFile())
-	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+	if err := mustReturn(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantWritten(t, wrote)

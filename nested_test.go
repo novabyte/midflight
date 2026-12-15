@@ -122,7 +122,7 @@ func newNakama(t *testing.T, content string, env map[string]string, args ...stri
 	}
 	flags := newFlags()
 	s := New(append(opts, WithFlags(flags), WithEnvPrefix("NAKAMA"), WithLogger(discard), WithUnknownKeys(RejectUnknownKeys),
-		WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }))...)
+		WithLookupEnv(mapEnv(env)))...)
 	def := nkDefaults()
 	def.mf = s
 	g := bindNakama(s, def)
@@ -461,32 +461,6 @@ func TestGroupRef(t *testing.T) {
 	}()
 }
 
-// TestRefChecks checks that a Set check that reads fields with Ref.In gets
-// the values of the update, and names only them in its error.
-func TestRefChecks(t *testing.T) {
-	t.Parallel()
-	s := New(WithLogger(discard))
-	def := nkDefaults()
-	g := bindNakama(s, def)
-	ping, pong, port := g.Ref(&def.Socket.PingPeriodMs), g.Ref(&def.Socket.PongWaitMs), g.Ref(&def.Socket.Port)
-	s.Check(func(snap *Snapshot) error {
-		if port.In(snap) == 1234 || ping.In(snap) >= pong.In(snap) {
-			return errors.New("bad socket")
-		}
-		return nil
-	})
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.Var(&def.Logger.Level).Override(t.Context(), "debug", "admin"); err != nil {
-		t.Errorf("override of a var that the check does not read: %v", err)
-	}
-	err := g.Var(&def.Socket.Port).Override(t.Context(), 1234, "admin")
-	if err == nil || err.Error() != `midflight: bad socket (read socket.port from override "admin")` {
-		t.Errorf("override of a var that the check reads: %v", err)
-	}
-}
-
 // TestRefBeforeInit checks that Ref.Load and Ref.In before Init return the
 // defaults, as Var.Load does, for a field bound from its tag too.
 func TestRefBeforeInit(t *testing.T) {
@@ -566,7 +540,7 @@ func TestBindNestedUpdates(t *testing.T) {
 func TestBindNestedRequired(t *testing.T) {
 	t.Parallel()
 	for _, env := range []map[string]string{nil, {"NAKAMA_SOCIAL_STEAM_APP_ID": "7"}} {
-		s := New(WithEnvPrefix("NAKAMA"), WithLogger(discard), WithLookupEnv(func(name string) (string, bool) { v, ok := env[name]; return v, ok }))
+		s := New(WithEnvPrefix("NAKAMA"), WithLogger(discard), WithLookupEnv(mapEnv(env)))
 		def := nkDefaults()
 		g := s.Bind("", def, Skip(&def.Limit), Skip(&def.Runtime.MinCount), Field(&def.Socket.TLS, ""),
 			Field(&def.Social.Steam.AppID, "", Required()))
@@ -777,7 +751,7 @@ func TestBindNestedPanics(t *testing.T) {
 		R leaf `yaml:"s"`
 	}
 	flags := newFlags()
-	s := New(WithFlags(flags), WithEnvPrefix("APP"), WithLookupEnv(func(string) (string, bool) { return "", false }), WithLogger(discard))
+	s := New(WithFlags(flags), WithEnvPrefix("APP"), WithLookupEnv(mapEnv(nil)), WithLogger(discard))
 	s.Define("taken.x", 0, "")
 	plain := New(WithLogger(discard)) // no flags: key conflicts are found by the key tree
 	plain.Define("socket.port", 0, "")

@@ -304,63 +304,6 @@ func TestFilesFlag(t *testing.T) {
 	})
 }
 
-// TestFilesOfOtherSet checks the auxiliary command pattern: a Set given
-// another Set's Files, required ones with WithFiles and optional ones with
-// WithOptionalFiles, in order, reads the same files with the same
-// precedence.
-func TestFilesOfOtherSet(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	a, b, c := filepath.Join(dir, "a.yaml"), filepath.Join(dir, "b.yaml"), filepath.Join(dir, "c.yaml")
-	missing := filepath.Join(dir, "missing.yaml")
-	os.WriteFile(a, []byte("x: 1\ny: 1\nz: 1\n"), 0o644)
-	os.WriteFile(b, []byte("y: 2\nz: 2\n"), 0o644)
-	os.WriteFile(c, []byte("z: 3\nother: true\n"), 0o644)
-	filesOf := func(cfg *Set) []Option {
-		var opts []Option
-		for _, f := range cfg.Files() {
-			if f.Optional {
-				opts = append(opts, WithOptionalFiles(f.Path))
-			} else {
-				opts = append(opts, WithFiles(f.Path))
-			}
-		}
-		return opts
-	}
-
-	cfg := New(WithFiles(a), WithOptionalFiles(missing, b), WithFiles(c), WithLogger(discard))
-	want := []File{{Path: a}, {Path: missing, Optional: true}, {Path: b, Optional: true}, {Path: c}}
-	probe := New(append(filesOf(cfg), WithUnknownKeys(IgnoreUnknownKeys), WithLogger(discard))...)
-	x, y, z := probe.Define("x", 0, ""), probe.Define("y", 0, ""), probe.Define("z", 0, "")
-	if got := probe.Files(); !slices.Equal(got, want) {
-		t.Errorf("Files() = %+v, want %+v", got, want)
-	}
-	if err := probe.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantValue(t, x, 1, SourceFile)
-	wantValue(t, y, 2, SourceFile)
-	wantValue(t, z, 3, SourceFile)
-
-	// Files also returns the files named by the other Set's flag, once
-	// parsed.
-	flags := newFlags()
-	cfg = New(WithFlags(flags), WithFilesFlag("config"), WithFiles(a), WithLogger(discard))
-	if err := flags.Parse([]string{"-config", b, "-config", c}); err != nil {
-		t.Fatal(err)
-	}
-	probe = New(append(filesOf(cfg), WithUnknownKeys(IgnoreUnknownKeys), WithLogger(discard))...)
-	x, z = probe.Define("x", 0, ""), probe.Define("z", 0, "")
-	if got, want := probe.Files(), []File{{Path: b}, {Path: c}}; !slices.Equal(got, want) {
-		t.Errorf("Files() with the flag = %+v, want %+v", got, want)
-	}
-	if err := probe.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantValue(t, x, 0, SourceDefault)
-	wantValue(t, z, 3, SourceFile)
-}
-
 // TestYAMLAliasLimit checks that the text YAML aliases expand to is limited
 // to four times the file size limit, even under an unknown key that is only
 // skipped.

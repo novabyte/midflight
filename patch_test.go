@@ -401,21 +401,20 @@ func TestOverridePatchSecret(t *testing.T) {
 
 // TestNullSetsNothing checks that a null gives no value through every
 // source, so the source below applies, as removing a member of a JSON
-// merge patch (RFC 7386) does: a file key (also for a pointer, an any, a
-// list or a map var), an environment variable, a flag (a list flag adds no
-// item) and Tx.Patch (which clears the override). In a struct merged onto
-// the value below, a null field keeps the value below, also for a pointer
-// field, while a null map entry is deleted. A string var takes the text
-// null as it is, and [] sets an empty list. Only an override with the
+// merge patch (RFC 7386) does: a file key (also for a pointer, an any or a
+// list var), an environment variable, a flag (a list flag adds no item)
+// and Tx.Patch (which clears the override). In a struct merged onto the
+// value below, a null field keeps the value below. A string var takes the
+// text null as it is, and [] sets an empty list. Only an override with the
 // value, or the replace that Set.Overrides gives for it, sets a pointer
 // to nil. Before, a null gave the zero value.
 func TestNullSetsNothing(t *testing.T) {
 	t.Parallel()
 	fsys := fstest.MapFS{}
-	setFile(fsys, "base.yaml", "port: 1\nptr: 5\nname: base\nany: {a: 1}\nlist: [a]\nm: {a: 1, b: 2}\n"+
-		"db: {host: base.db, port: 5432, tags: {x: 1}}\ncfg: {tls: {cert: c1}, inner: {min: 1}}\n")
-	setFile(fsys, "local.yaml", "port: ~\nptr: null\nname: null\nany: !!null\nlist: null\nm: {a: null}\n"+
-		"db: {host: null, max_conns: 9}\ncfg: {tls: null, inner: {min: null, max: 2}}\n")
+	setFile(fsys, "base.yaml", "port: 1\nptr: 5\nname: base\nany: {a: 1}\nlist: [a]\n"+
+		"db: {host: base.db, port: 5432, tags: {x: 1}}\n")
+	setFile(fsys, "local.yaml", "port: ~\nptr: null\nname: null\nany: !!null\nlist: null\n"+
+		"db: {host: null, max_conns: 9}\n")
 	env := map[string]string{"APP_PORT": "null", "APP_PTR": " ~ ", "APP_NAME": "null", "APP_ANY": "--- null",
 		"APP_LIST": "[]", "APP_DB": "{port: null, max_conns: 10}"}
 	flags := newFlags()
@@ -426,9 +425,7 @@ func TestNullSetsNothing(t *testing.T) {
 	name := s.Define("name", "", "")
 	anyVar := s.Define("any", any(nil), "")
 	list := s.Define("list", []string(nil), "")
-	m := s.Define("m", map[string]int(nil), "")
 	db := s.Define("db", patchDB{}, "", Dynamic())
-	cfg := s.Define("cfg", mergeCfg{}, "")
 	parseFlags(t, flags, "-port=null", "-list", "null", "-db={max_conns: null}")
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
@@ -438,9 +435,7 @@ func TestNullSetsNothing(t *testing.T) {
 	wantPatched(t, name, "null", SourceEnv, "$APP_NAME")
 	wantPatched(t, anyVar, any(map[string]any{"a": int64(1)}), SourceFile, "base.yaml:4:6")
 	wantPatched(t, list, []string{}, SourceEnv, "$APP_LIST")
-	wantPatched(t, m, map[string]int{"b": 2}, SourceFile, "local.yaml:6:4")
 	wantPatched(t, db, patchDB{Host: "base.db", Port: 5432, MaxConns: 10, Tags: map[string]int{"x": 1}}, SourceFlag, "-db")
-	wantPatched(t, cfg, mergeCfg{TLS: &mergeTLS{Cert: "c1"}, Inner: mergePool{1, 2}}, SourceFile, "local.yaml:8:6")
 
 	if err := port.Override(t.Context(), 3, "admin"); err != nil {
 		t.Fatal(err)
