@@ -135,7 +135,7 @@ mux.HandleFunc("PUT /config/{key}", func(w http.ResponseWriter, r *http.Request)
 })
 ```
 
-The handler can send the error to the client: the errors of secret settings, and of checks that read them with `In`, never show their values. A body of `null` clears the override, which brings back the value from the sources below it. Overrides made at runtime are lost on restart. An override never waits for a file: reloads read the files before they take the lock of the updates, so a stalled network mount cannot hang the endpoint, and the context bounds the wait for other updates.
+The handler can send the error to the client: the errors of secret settings, and of checks that read them with `In`, never show their values. For a setting that isn't a string, a body of `null` clears the override, which brings back the value from the sources below it. Overrides made at runtime are lost on restart. An override never waits for a file: reloads read the files before they take the lock of the updates, so a stalled network mount cannot hang the endpoint, and the context bounds the wait for other updates.
 
 Settings that a check keeps equal, such as a database host and the name in its certificate, can't change one override at a time, since the check refuses the first one. `Update` makes and clears several overrides as one change, checked once, and applies all of them or none:
 
@@ -290,7 +290,7 @@ Settings that the program reads each time it uses them, such as timeouts, limits
 
 ## Versioning
 
-Midflight's first releases are v0.9.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change.
+Midflight's v0 releases are previews: they can run in production, but the API is frozen only at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change.
 
 ## Contribute
 
