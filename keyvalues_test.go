@@ -129,7 +129,7 @@ func TestKeyValuesSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, err := range errs {
-		wantError(t, err, "invalid value for env (redacted)")
+		wantError(t, err, "invalid value (redacted)")
 	}
 	shown := fmt.Sprint(errs, env.String(), env.Info(), logs.String())
 	if strings.Contains(shown, "hunter") || strings.Contains(shown, "TOKEN") {

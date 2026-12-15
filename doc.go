@@ -62,8 +62,11 @@
 //     below, and a null map entry is deleted (see below).
 //
 // So a null never sets a [Required] var. To set a zero value, write it: 0,
-// "", false or []. A struct or a map merges, so {} keeps the value below:
-// write each field, or delete each entry with null. A pointer or an
+// false, [] or, in a file, "". A var read from text as it is, such as a
+// string, takes the text "" as two quotes, and an empty variable sets
+// nothing: set such a var empty in a file, with an empty flag (-name=)
+// or with [Var.Override]. A struct or a map merges, so {} keeps the value
+// below: write each field, or delete each entry with null. A pointer or an
 // interface that a source sets is set back to nil only by [Var.Override]
 // or [Tx.Override] with nil, or by the replace of [Tx.Apply] that reports
 // such an override.
@@ -204,10 +207,18 @@
 // updates, so they must not make updates (see "Errors and panics"). The
 // var checks of the values of the files and the environment run while a
 // reload reads them, before it takes that lock: one may make an override,
-// which applies before the reload, but must not call Init or Reload. The
-// errors of checks that read a secret with In, or that get a group with a
-// secret field, are redacted, so an admin endpoint may return the error of
-// an override to its client (see "Secrets" for what is not protected).
+// which applies before the reload, but must not call Init or Reload.
+//
+// The errors of checks that read a secret are redacted, so an admin
+// endpoint may return the error of an override to its client (see
+// "Secrets" for what is not protected). A var check of a secret var fails
+// with "invalid value (redacted)", but the checks of the package give
+// their reason without the value, such as "must be positive". A Set
+// check that reads a secret with In, or a Group check of a group with a
+// secret field, fails with "check failed (redacted, ...)", whatever its
+// error says. So give a rule that reads a secret only to test that it is
+// set, or equal to another value, a check of its own: the errors of the
+// other rules then stay readable.
 //
 // # Reading values
 //
@@ -458,15 +469,15 @@
 // local development and tests may poll every 100ms.
 //
 // A failed reload is logged and keeps the values; it does not stop the
-// updater. Watch and Signal also recover the panics of the program's code
-// that they call (see "Errors and panics"). A reload in progress stops
-// with the context of its updater.
-// Reloads run one at a time, from the read of their files to the update
-// that applies them, so the newest files win. A reload reads the files
-// before it takes the lock of the updates, so overrides do not wait for
-// it; those made meanwhile apply before it, and it applies over them.
-// Programs may write their own updaters, or serve an admin endpoint (see
-// the handler example).
+// updater. Watch logs a failure once until its error changes, and the next
+// reload that succeeds at Info. Watch and Signal also recover the panics
+// of the program's code that they call (see "Errors and panics"). A reload
+// in progress stops with the context of its updater. Reloads run one at a
+// time, from the read of their files to the update that applies them, so
+// the newest files win. A reload reads the files before it takes the lock
+// of the updates, so overrides do not wait for it; those made meanwhile
+// apply before it, and it applies over them. Programs may write their own
+// updaters, or serve an admin endpoint (see the handler example).
 //
 // # Secrets
 //
@@ -577,11 +588,10 @@
 //
 // [Set.PrintDefaults] writes the help of the vars and flags, under the
 // headings of their sections, which show the usage tags of the sections
-// of [Set.Bind]. A command that
-// needs a few settings, such as a health probe, defines them in a small Set
-// of its own that reads the [Set.Files] of the program with
-// [IgnoreUnknownKeys], so that other invalid settings cannot fail it (see
-// the auxiliary command example).
+// of [Set.Bind]. A command that needs a few settings, such as a health
+// probe, defines them in a small Set of its own that reads the
+// [Set.Files] of the program with [IgnoreUnknownKeys], so that other
+// invalid settings cannot fail it (see the auxiliary command example).
 //
 // # Testing
 //

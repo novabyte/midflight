@@ -766,7 +766,7 @@ func yamlErrorAt(path string, b *base, keyPath string, err error) error {
 		msg := plainMessage(err, ptr)
 		return newErrorMsg("", SourceFile, where, &messageError{msg, err}, "midflight: "+where+": "+msg)
 	case b.secret:
-		return newError(b.key, SourceFile, where, fmt.Errorf("invalid value for %s (redacted)", b.key))
+		return newError(b.key, SourceFile, where, errors.New("invalid value (redacted)"))
 	}
 	prefix := "/" + strings.ReplaceAll(keyPath, ".", "/")
 	if rest, found := strings.CutPrefix(string(ptr), prefix); found && (rest == "" || rest[0] == '/') {

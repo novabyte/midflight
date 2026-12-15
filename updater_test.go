@@ -208,11 +208,31 @@ func TestWatchErrors(t *testing.T) {
 			t.Errorf("logged %d times, want 1:\n%s", n, logs.String())
 		}
 
-		// Once fixed, the file is read again.
+		// Once fixed, the file is read again, and the end of the failure is
+		// logged.
 		replaceFile(t, path, "a: 3\n")
 		time.Sleep(2500 * time.Millisecond)
 		synctest.Wait()
 		wantValue(t, a, 3, SourceFile)
+		reloaded := `level=INFO msg="midflight: reloaded" updater=watch changes=`
+		if n := strings.Count(logs.String(), reloaded+"1\n"); n != 1 {
+			t.Errorf("reload logged %d times, want 1:\n%s", n, logs.String())
+		}
+
+		// A failure that a revert fixes changes no value, so only that
+		// record shows its end. A reload with no failure before is not
+		// logged.
+		replaceFile(t, path, "a: y\n")
+		time.Sleep(2500 * time.Millisecond)
+		replaceFile(t, path, "a: 3\n")
+		time.Sleep(2500 * time.Millisecond)
+		replaceFile(t, path, "a: 4\n")
+		time.Sleep(2500 * time.Millisecond)
+		synctest.Wait()
+		wantValue(t, a, 4, SourceFile)
+		if n := strings.Count(logs.String(), reloaded); n != 2 || !strings.Contains(logs.String(), reloaded+"0\n") {
+			t.Errorf("reload logged %d times, want 2, the second with no change:\n%s", n, logs.String())
+		}
 	})
 }
 

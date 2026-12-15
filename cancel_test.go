@@ -159,10 +159,10 @@ func TestCancelWaitForLock(t *testing.T) {
 
 // TestCancelHungRead checks that Init and Reload give up a file read that
 // hangs, as on a stalled network file system, when their context is
-// cancelled. They return at once an error that wraps context.Canceled,
-// apply nothing, report the read as failed and release updateMu, so the
-// next override succeeds. The abandoned read still closes its file once it
-// returns.
+// cancelled. They return at once an error that names the file and wraps
+// context.Canceled, apply nothing, report the read as failed and release
+// updateMu, so the next override succeeds. The abandoned read still
+// closes its file once it returns.
 func TestCancelHungRead(t *testing.T) {
 	t.Parallel()
 	for _, what := range []string{"Init", "Reload"} {
@@ -190,7 +190,7 @@ func TestCancelHungRead(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			go func() { <-entered; cancel() }()
 			err := mustReturn(t, what, func() error { return call(ctx) })
-			wantCanceled(t, err, "midflight: "+what+" stopped while reading the sources")
+			wantCanceled(t, err, "midflight: "+what+" stopped while reading a.yaml")
 			if what == "Init" {
 				wantValue(t, a, 0, SourceDefault)
 				wantValue(t, b, 0, SourceDefault)
@@ -284,7 +284,7 @@ func TestCancelBetweenFiles(t *testing.T) {
 		}}
 	s := New(WithFS(fsys), WithFiles("a.yaml", "b.yaml"), WithLogger(discard))
 	a := s.Define("a", 0, "", Dynamic())
-	wantCanceled(t, s.Init(ctx), "midflight: Init stopped while reading the sources")
+	wantCanceled(t, s.Init(ctx), "midflight: Init stopped while reading a.yaml")
 	wantValue(t, a, 0, SourceDefault)
 	mu.Lock()
 	defer mu.Unlock()

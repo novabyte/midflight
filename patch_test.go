@@ -377,8 +377,8 @@ func TestOverridePatchSecret(t *testing.T) {
 		setFile(fsys, "config.yaml", file)
 		errs = append(errs, s.Reload(t.Context()))
 	}
-	wantError(t, errs[0], `midflight: override "admin": db: invalid value for db (redacted)`)
-	wantError(t, errs[1], `midflight: override "admin": creds: invalid value for creds (redacted)`)
+	wantError(t, errs[0], `midflight: override "admin": db: invalid value (redacted)`)
+	wantError(t, errs[1], `midflight: override "admin": creds: invalid value (redacted)`)
 	errs = append(errs, patch(s, "db", "{max_conns: s3cret-x}", "admin"), patch(s, "creds", "{host: [s3cret-y]}", "admin"),
 		patch(s, "keys", "{a: [s3cret-z]}", "admin"))
 	for _, err := range errs {

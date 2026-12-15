@@ -93,9 +93,60 @@ func TestSetCheckSecretRead(t *testing.T) {
 	})
 }
 
+// TestSecretCheckReasons checks that the error of each check of the package
+// on a secret var gives its reason without the value, and that the error of
+// a check of the program, which may show the value, is replaced.
+func TestSecretCheckReasons(t *testing.T) {
+	t.Parallel()
+	s := New(WithLogger(discard))
+	vars := map[string]*Var[int]{
+		"between":  s.Define("between", 1000, "", Secret(), Between(1000, 9999), Dynamic()),
+		"min":      s.Define("min", 1000, "", Secret(), Min(1000), Dynamic()),
+		"max":      s.Define("max", 1000, "", Secret(), Max(9999), Dynamic()),
+		"oneof":    s.Define("oneof", 1000, "", Secret(), OneOf(1000, 2000), Dynamic()),
+		"positive": s.Define("positive", 1000, "", Secret(), Positive(), Dynamic()),
+		"nonneg":   s.Define("nonneg", 1000, "", Secret(), NonNegative(), Dynamic()),
+		"orzero":   s.Define("orzero", 1000, "", Secret(), OrZero(Min(1000)), Dynamic()),
+		"custom": s.Define("custom", 1000, "", Secret(), Dynamic(), Check(func(v int) error {
+			if v < 0 {
+				return fmt.Errorf("%d is not a code", v)
+			}
+			return nil
+		})),
+	}
+	key := s.Define("key", "k", "", Secret(), NotEmpty(), Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for name, reason := range map[string]string{
+		"between":  "must be between 1000 and 9999",
+		"min":      "must be at least 1000",
+		"max":      "must be at most 9999",
+		"oneof":    "must be one of 1000, 2000",
+		"positive": "must be positive",
+		"nonneg":   "must not be negative",
+		"orzero":   "must be at least 1000",
+		"custom":   "invalid value (redacted)",
+	} {
+		value := -123456
+		if name == "max" {
+			value = 123456
+		}
+		err := vars[name].Override(t.Context(), value, "admin")
+		if got, want := fmt.Sprint(err), "midflight: "+name+": "+reason; got != want {
+			t.Errorf("%s: error %q, want %q", name, got, want)
+		}
+	}
+	err := key.Override(t.Context(), "", "admin")
+	if got, want := fmt.Sprint(err), "midflight: key: must not be empty"; got != want {
+		t.Errorf("key: error %q, want %q", got, want)
+	}
+}
+
 // TestSecretChecks checks that the errors of a failed check of a secret var,
 // from a file, the environment or an override, and its printed forms and
-// logs never show the value. The var itself logs as [redacted].
+// logs never show the value. The var itself logs as [redacted]. Between,
+// a check of the package, keeps its reason, which shows no value.
 func TestSecretChecks(t *testing.T) {
 	// Not parallel: t.Setenv.
 	var logs bytes.Buffer
@@ -113,7 +164,7 @@ func TestSecretChecks(t *testing.T) {
 	errs = append(errs, s.Init(t.Context()))
 	errs = append(errs, patch(s, "pin", "123456", ""), pin.Override(t.Context(), 123456, ""))
 	for _, err := range errs {
-		if err == nil || strings.Contains(withoutPath(err.Error(), path), "123456") || !strings.Contains(err.Error(), "invalid value for pin (redacted)") {
+		if err == nil || strings.Contains(withoutPath(err.Error(), path), "123456") || !strings.Contains(err.Error(), "pin: must be between 1000 and 9999") {
 			t.Errorf("error %v", err)
 		}
 	}
@@ -235,8 +286,8 @@ func TestSecretMerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct{ file, want string }{
-		{"db: {host: s3cret-bad}\nfl: {host: s3cret-ok}\n", "midflight: $SM_DB: db: invalid value for db (redacted)"},
-		{"db: {host: s3cret-ok}\nfl: {host: s3cret-bad}\n", "midflight: -fl: fl: invalid value for fl (redacted)"},
+		{"db: {host: s3cret-bad}\nfl: {host: s3cret-ok}\n", "midflight: $SM_DB: db: invalid value (redacted)"},
+		{"db: {host: s3cret-ok}\nfl: {host: s3cret-bad}\n", "midflight: -fl: fl: invalid value (redacted)"},
 	} {
 		replaceFile(t, path, tt.file)
 		err := s.Reload(t.Context())

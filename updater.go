@@ -102,7 +102,8 @@ func (s *Set) Run(ctx context.Context, updaters ...Updater) error {
 // the problem is logged once until it changes: at Warn for a file that
 // cannot be found or read, and at Error for a failed reload, one record
 // per problem (see [Error]). [Set.Status] reports it until the file is
-// back or a reload succeeds. A failed reload is tried again:
+// back or a reload succeeds. The first reload that succeeds after a failed
+// one is logged at Info. A failed reload is tried again:
 //   - at each poll, if it could not read a file or panicked;
 //   - when a file changes, if a file has an invalid value;
 //   - when a file changes or an override is made or cleared, if a check of
@@ -139,6 +140,9 @@ func Watch(interval time.Duration) Updater {
 			n, err := s.reloadAs(ctx, TriggerWatch)
 			switch {
 			case err == nil:
+				if lastErr != "" { // the failure was logged, so its end is too
+					s.logger().Info("midflight: reloaded", "updater", "watch", "changes", n)
+				}
 				lastErr = ""
 				s.trace(ctx, "midflight: reloaded", "updater", "watch", "changes", n)
 			case err.Error() != lastErr:

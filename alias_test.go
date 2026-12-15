@@ -222,7 +222,7 @@ func TestAliasFiles(t *testing.T) {
 		s := New(WithFiles(path), WithLogger(discard))
 		s.Define("token", "", "", Secret(), Alias("old_token"))
 		err := s.Init(t.Context())
-		wantError(t, err, path+":1:12: token: invalid value for token (redacted)")
+		wantError(t, err, path+":1:12: token: invalid value (redacted)")
 		if strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("error %q shows the secret", err)
 		}
@@ -318,7 +318,7 @@ func TestEnvFile(t *testing.T) {
 	for e := range Errors(err) {
 		msgs = append(msgs, e.Error())
 	}
-	want := []string{"midflight: $APP_CREDS_FILE: creds: invalid value for creds (redacted)",
+	want := []string{"midflight: $APP_CREDS_FILE: creds: invalid value (redacted)",
 		"midflight: $APP_PLAIN_FILE: plain: bad user for hunter2"}
 	if !slices.Equal(msgs, want) {
 		t.Errorf("errors %q, want %q", msgs, want)
@@ -338,8 +338,8 @@ func TestEnvFile(t *testing.T) {
 		{"too large", strings.Repeat("x", 65), "", "", "midflight: $APP_V_FILE: v: " + filepath.Join(dir, "v") + ": file larger than 64 bytes", false},
 		{"invalid", "hunter2", "", "", "", false}, // the error of $APP_V
 		{"check", "1000", "", "", "", false},
-		{"secret", "hunter2", "", "", "midflight: $APP_V_FILE: v: invalid value for v (redacted)", true},
-		{"secret check", "1000", "", "", "midflight: $APP_V_FILE: v: invalid value for v (redacted)", true},
+		{"secret", "hunter2", "", "", "midflight: $APP_V_FILE: v: invalid value (redacted)", true},
+		{"secret check", "1000", "", "", "midflight: $APP_V_FILE: v: must be between 0 and 100", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

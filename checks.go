@@ -5,7 +5,6 @@ package midflight
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -16,7 +15,16 @@ import (
 
 // This file holds the checks that the package provides as VarOptions, and
 // how Define turns a check option into a function of the var's type. Their
-// errors show the value; Var.check redacts them for secrets.
+// errors show the value; for a secret, base.redact keeps only their reason.
+
+// A checkReason is the error of a check of the package. Its message shows
+// the value, and its reason, such as "must be positive", does not.
+type checkReason struct{ msg, reason string }
+
+func (e *checkReason) Error() string { return e.msg }
+
+// errEmpty is the error of NotEmpty, which shows no value.
+var errEmpty = &checkReason{"must not be empty", "must not be empty"}
 
 // Between returns a VarOption that accepts only values from lo to hi,
 // inclusive. lo and hi must have the type of the var: write 1.0, not 1,
@@ -25,7 +33,7 @@ import (
 func Between[T cmp.Ordered](lo, hi T) VarOption {
 	return typedCheck("Between", func(v T) error {
 		if !(lo <= v && v <= hi) { // rejects NaN
-			return fmt.Errorf("%v is not between %v and %v", v, lo, hi)
+			return &checkReason{fmt.Sprintf("%v is not between %v and %v", v, lo, hi), fmt.Sprintf("must be between %v and %v", lo, hi)}
 		}
 		return nil
 	}, lo, hi)
@@ -36,7 +44,7 @@ func Between[T cmp.Ordered](lo, hi T) VarOption {
 func Min[T cmp.Ordered](lo T) VarOption {
 	return typedCheck("Min", func(v T) error {
 		if !(v >= lo) { // rejects NaN
-			return fmt.Errorf("%v is less than %v", v, lo)
+			return &checkReason{fmt.Sprintf("%v is less than %v", v, lo), fmt.Sprintf("must be at least %v", lo)}
 		}
 		return nil
 	}, lo)
@@ -47,7 +55,7 @@ func Min[T cmp.Ordered](lo T) VarOption {
 func Max[T cmp.Ordered](hi T) VarOption {
 	return typedCheck("Max", func(v T) error {
 		if !(v <= hi) { // rejects NaN
-			return fmt.Errorf("%v is greater than %v", v, hi)
+			return &checkReason{fmt.Sprintf("%v is greater than %v", v, hi), fmt.Sprintf("must be at most %v", hi)}
 		}
 		return nil
 	}, hi)
@@ -109,7 +117,8 @@ func OneOf[T comparable](values ...T) VarOption {
 		for i, x := range values {
 			list[i] = fmt.Sprintf("%v", x)
 		}
-		return fmt.Errorf("%v is not one of %s", v, strings.Join(list, ", "))
+		joined := strings.Join(list, ", ")
+		return &checkReason{fmt.Sprintf("%v is not one of %s", v, joined), "must be one of " + joined}
 	}, args...)
 }
 
@@ -181,14 +190,14 @@ func appendChecks[T any](dst []func(T) error, op *option) ([]func(T) error, stri
 		if op.kind == optPositive {
 			return append(dst, func(v T) error {
 				if sign(v) <= 0 {
-					return fmt.Errorf("%v is not positive", v)
+					return &checkReason{fmt.Sprintf("%v is not positive", v), "must be positive"}
 				}
 				return nil
 			}), ""
 		}
 		return append(dst, func(v T) error {
 			if sign(v) < 0 {
-				return fmt.Errorf("%v is negative", v)
+				return &checkReason{fmt.Sprintf("%v is negative", v), "must not be negative"}
 			}
 			return nil
 		}), ""
@@ -206,12 +215,12 @@ func appendChecks[T any](dst []func(T) error, op *option) ([]func(T) error, stri
 			rv := reflect.ValueOf(&v).Elem()
 			for rv.Kind() == reflect.Pointer {
 				if rv.IsNil() {
-					return errors.New("must not be empty")
+					return errEmpty
 				}
 				rv = rv.Elem()
 			}
 			if rv.Len() == 0 {
-				return errors.New("must not be empty")
+				return errEmpty
 			}
 			return nil
 		}), ""

@@ -1081,15 +1081,20 @@ func formatText[T any](v T, isText bool, opts yaml.Options) string {
 }
 
 // redact returns err, or an error without the value if the var is
-// secret: YAML errors quote the value they could not unmarshal.
+// secret: YAML errors quote the value they could not unmarshal, and
+// checks may show it. The error of a check of the package keeps its
+// reason (see checkReason). The message has no key, as Error adds it.
 func (b *base) redact(err error) error {
 	if !b.secret {
 		return err
 	}
-	if line, column, _, ok := yaml.Position(err); ok && line > 0 {
-		return fmt.Errorf("yaml: line %d, column %d: invalid value for %s (redacted)", line, column, b.key)
+	if r, ok := err.(*checkReason); ok {
+		return errors.New(r.reason)
 	}
-	return fmt.Errorf("invalid value for %s (redacted)", b.key)
+	if line, column, _, ok := yaml.Position(err); ok && line > 0 {
+		return fmt.Errorf("yaml: line %d, column %d: invalid value (redacted)", line, column)
+	}
+	return errors.New("invalid value (redacted)")
 }
 
 // isEmptyNode reports whether tok is an empty node, such as the value of

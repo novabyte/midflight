@@ -647,7 +647,7 @@ func TestWarnUnknownKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantMsgs := [][3]string{
-		{"db.creds", a + ":6:20", "invalid value for db.creds (redacted)"},
+		{"db.creds", a + ":6:20", "invalid value (redacted)"},
 		{"server.port", a + ":1:1", `unknown key "server.port" (keys nest in files: server: {port: ...})`},
 		{"server.prot", a + ":4:3", `unknown key "server.prot"`},
 		{"old", b + ":1:1", `unknown key "old"`},

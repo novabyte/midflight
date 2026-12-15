@@ -21,6 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** Panics are recovered only on the delivery goroutine (observers, `OnOverride` functions, `MetricsHooks.Changed`) and by `Watch` and `Signal`. Elsewhere, those of checks, unmarshalers and the `Read`, `Rejected` and `WatchFailed` hooks reach the caller, and a panic in a check or an unmarshaler applies nothing. A panic in a call that `Observe` makes itself, with the current value, reaches its caller and removes the observer. `Watch` and `Signal` log a panic at Error with its value and stack, not redacted even for a secret var, and keep running; a reload that panics in a check or an unmarshaler fails, and `Status` and `MetricsHooks.Read` get its error without the value and stack.
 - **Breaking:** `MetricsHooks.Folded` is called by each update that folds, before it returns, with the number of updates it folded: 1 when it joins a fold, or all those waiting plus itself when it starts one (1025 at the 1024-update limit). Its panics reach the caller of that update, unless `Watch` or `Signal` made it, and the values stay applied.
 - **Breaking:** Change log records give values to the handler as `slog.LogValuer`s. A marshaler that panics there leaves slog's text of the panic in the record, instead of `[marshaler panicked]` and an Error record.
+- **Breaking:** The error of a check of a secret var no longer repeats its key: `db.password: invalid value (redacted)`. The checks of the package, such as `Between` and `NotEmpty`, give their reason without the value: `db.pin: must be between 1000 and 9999`.
+- The error of an `Init` or `Reload` stopped by its context during a file read names the file: `midflight: Init stopped while reading config.yaml: context deadline exceeded`.
+- `Watch` logs at Info the first reload that succeeds after a failed one, so a fix that changes no value, such as a revert, shows in the logs too.
 
 ### Added
 

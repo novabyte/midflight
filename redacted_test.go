@@ -230,14 +230,14 @@ func TestRedactedSources(t *testing.T) {
 	// Errors name the key, never the value.
 	replaceFile(t, path, "db:\n  pin: s3cret-file-pin\n")
 	err := s.Reload(t.Context())
-	wantError(t, err, "midflight: "+path+":2:8: db.pin: invalid value for db.pin (redacted)")
+	wantError(t, err, "midflight: "+path+":2:8: db.pin: invalid value (redacted)")
 	fmt.Fprintln(&shown, err)
 	s2 := New(WithEnvPrefix("APP"), WithLogger(discard))
 	s2.lookupEnv = func(name string) (string, bool) { return "s3cret-env-pin", name == "APP_DB_PIN" }
 	def2 := redactedDB{}
 	s2.Bind("db", &def2, Skip(&def2.Token))
 	err = s2.Init(t.Context())
-	wantError(t, err, "midflight: $APP_DB_PIN: db.pin: invalid value for db.pin (redacted)")
+	wantError(t, err, "midflight: $APP_DB_PIN: db.pin: invalid value (redacted)")
 	fmt.Fprintln(&shown, err)
 	syncSet(t, s)
 	if got := shown.String() + logs.String(); strings.Contains(got, "s3cret") {
@@ -291,10 +291,10 @@ func TestRedactedTextSources(t *testing.T) {
 	if l := g.Load(); !slices.Equal(l.Tags.Reveal(), []string{"a", "b", "c", "d, e"}) || !reflect.DeepEqual(l.Env.Reveal(), KeyValues{"A": "1", "B": "2,3"}) {
 		t.Errorf("group = %q %v", l.Tags.Reveal(), l.Env.Reveal())
 	}
-	if err := patch(s, "env", "s3cret", ""); err == nil || !strings.Contains(err.Error(), "invalid value for env (redacted)") {
+	if err := patch(s, "env", "s3cret", ""); err == nil || !strings.Contains(err.Error(), "invalid value (redacted)") {
 		t.Errorf("override: %v", err)
 	}
-	if err := patch(s, "keys", "[a, b", ""); err == nil || !strings.Contains(err.Error(), "invalid value for keys (redacted)") {
+	if err := patch(s, "keys", "[a, b", ""); err == nil || !strings.Contains(err.Error(), "invalid value (redacted)") {
 		t.Errorf("override: %v", err)
 	}
 	var help bytes.Buffer

@@ -209,8 +209,8 @@ func TestTextLists(t *testing.T) {
 	wantSourcesError(t, []point{}, "{x: 1}", "(YAML list, e.g. [a, b])")
 	wantSourcesError(t, [][]int{}, "1,2", "(YAML list, e.g. [a, b])")
 	// The errors of a secret list do not show the text.
-	wantSourcesError(t, []int{}, "1,s3cret", "invalid value for v (redacted)", Secret())
-	wantSourcesError(t, []int{}, "s3cret", "invalid value for v (redacted)", Secret())
+	wantSourcesError(t, []int{}, "1,s3cret", "invalid value (redacted)", Secret())
+	wantSourcesError(t, []int{}, "s3cret", "invalid value (redacted)", Secret())
 }
 
 // wantItems checks that the environment and Tx.Patch read text, a list

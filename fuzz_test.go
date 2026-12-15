@@ -615,8 +615,9 @@ func checkApplied(t *testing.T, tf textVar, text string, src Source, origin stri
 func roundTrips(got, want any) bool { return goString(got) == goString(want) }
 
 // redactedError matches the error of a rejected secret value, after the
-// prefix that Tx.Patch adds.
-var redactedError = regexp.MustCompile(`^(?:yaml: line [1-9][0-9]*, column [1-9][0-9]*: )?invalid value for (.+) \(redacted\)$`)
+// prefix that Tx.Patch adds: redacted, or the reason of a check of the
+// package (secret.int has Between(0, 100)), which shows no value.
+var redactedError = regexp.MustCompile(`^(?:(?:yaml: line [1-9][0-9]*, column [1-9][0-9]*: )?invalid value \(redacted\)|must be between 0 and 100)$`)
 
 // checkRedacted checks that err, an error of a secret var after prefix,
 // is redacted and does not show text.
@@ -626,10 +627,11 @@ func checkRedacted(t *testing.T, tf textVar, text, prefix string, err error) {
 		return
 	}
 	msg, ok := strings.CutPrefix(err.Error(), prefix)
-	if m := redactedError.FindStringSubmatch(msg); !ok || m == nil || m[1] != tf.key {
+	m := redactedError.FindString(msg)
+	if !ok || m == "" {
 		t.Errorf("%s set to %q: error %q is not redacted", tf.key, text, err)
 	}
-	fixed := prefix + "invalid value for " + tf.key + " (redacted)"
+	fixed := prefix + m
 	if len(text) >= 4 && !strings.Contains(fixed, text) && strings.Contains(err.Error(), text) {
 		t.Errorf("%s set to %q: error %q shows the text", tf.key, text, err)
 	}

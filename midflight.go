@@ -1043,8 +1043,9 @@ func (s *Set) newEnvs(b *base, batch []namedEnv) []namedEnv {
 //   - an observer of its values, or MetricsHooks.Changed, panics (see
 //     "Errors and panics"). The values stay applied;
 //   - ctx is done while Init waits for a reload, reads the files or waits
-//     for another update to apply its values. The error wraps ctx.Err(),
-//     nothing is applied, and the read, if started, is reported to
+//     for another update to apply its values. The error wraps ctx.Err()
+//     and names the file whose read it stopped, if any. Nothing is
+//     applied, and the read, if started, is reported to
 //     [MetricsHooks].Read and [Set.Status] as failed. A file read that Init
 //     stops finishes in its own goroutine, which then closes the file;
 //   - ctx is done while Init waits for its observers, as above.
@@ -1117,8 +1118,12 @@ func waitCanceled(what string, err error) error {
 }
 
 // readCanceled returns the error, wrapping ctx.Err(), of what (Init or
-// Reload), which stopped reading the sources because ctx was done.
-func readCanceled(ctx context.Context, what string) error {
+// Reload), which stopped reading the sources because ctx was done: while
+// it read the file at path, if path is not "".
+func readCanceled(ctx context.Context, what, path string) error {
+	if path != "" {
+		return fmt.Errorf("midflight: %s stopped while reading %s: %w", what, path, ctx.Err())
+	}
 	return fmt.Errorf("midflight: %s stopped while reading the sources: %w", what, ctx.Err())
 }
 
@@ -1189,9 +1194,10 @@ func (s *Set) logInit(changes int) {
 //     but its default would set a [Required] var, now or after a restart;
 //   - ctx is done while Reload waits for another reload, reads the files
 //     or waits for another update to apply them. The error wraps
-//     ctx.Err(), and a read that Reload started is reported to
-//     MetricsHooks.Read and Set.Status as failed. Watch and Signal reload
-//     with the context of Run, so their reload stops with them.
+//     ctx.Err() and names the file whose read it stopped, if any, and a
+//     read that Reload started is reported to MetricsHooks.Read and
+//     Set.Status as failed. Watch and Signal reload with the context of
+//     Run, so their reload stops with them.
 //
 // Code that an update or a reload runs must not call Reload: the call
 // waits until ctx is done (see "Errors and panics" in the package docs).
@@ -1411,7 +1417,7 @@ func (s *Set) readSources(ctx context.Context, first bool, what string) (*source
 	r.fileVals = make([]staged, len(entries))
 	for i := range files {
 		if ctx.Err() != nil {
-			return nil, readCanceled(ctx, what)
+			return nil, readCanceled(ctx, what, "")
 		}
 		data, err := readFile(ctx, s.fsys, &files[i], s.fileLimit(), first)
 		if f := files[i]; first && f.once {
@@ -1420,6 +1426,9 @@ func (s *Set) readSources(ctx context.Context, first bool, what string) (*source
 			s.mu.Lock()
 			s.files[i].info, s.files[i].once, s.files[i].data, s.files[i].readErr = f.info, true, f.data, f.readErr
 			s.mu.Unlock()
+		}
+		if err != nil && ctx.Err() != nil { // ctx stopped this read
+			return nil, readCanceled(ctx, what, files[i].Path)
 		}
 		if err == nil {
 			s.trace(ctx, "midflight: file read", "path", files[i].Path, "bytes", len(data))
@@ -1476,8 +1485,8 @@ func (s *Set) readSources(ctx context.Context, first bool, what string) (*source
 		s.status.unknownEnv = unknown
 		s.mu.Unlock()
 	}
-	if ctx.Err() != nil { // the errors may be those of the reads it stopped
-		return nil, readCanceled(ctx, what)
+	if ctx.Err() != nil { // the errors may be those of EnvFile reads it stopped
+		return nil, readCanceled(ctx, what, "")
 	}
 	return r, nil
 }
