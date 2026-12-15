@@ -499,11 +499,12 @@ type UnknownKeys int
 // The policies for unknown keys.
 const (
 	// RejectUnknownKeysOnReload, the default, makes unknown keys warnings
-	// at startup (the first read that succeeds), so an older binary that
-	// restarts on newer files starts. A later read accepts the unknown keys
-	// that the last successful read had, which stay listed in
-	// Status.UnknownKeys and are not logged again. It fails on any other,
-	// so a misspelt key added to an edited file is not missed.
+	// at startup (the first read that succeeds, and a failed Init, which
+	// logs them but does not list them), so an older binary that restarts
+	// on newer files starts. A later read accepts the unknown keys that the
+	// last successful read had, which stay listed in Status.UnknownKeys and
+	// are not logged again. It fails on any other, so a misspelt key added
+	// to an edited file is not missed.
 	RejectUnknownKeysOnReload UnknownKeys = iota + 1
 	// RejectUnknownKeys makes unknown keys errors, at Init too. An older
 	// binary that restarts then fails on a key that only a newer one reads,
@@ -512,8 +513,9 @@ const (
 	// WarnUnknownKeys makes unknown keys warnings, always. Each read that
 	// succeeds lists them in Status.UnknownKeys, and logs at Warn each key
 	// that the previous successful read did not list, with its position
-	// and the message of the error it would have been. It suits files that
-	// may still hold keys the program no longer reads.
+	// and the message of the error it would have been; a failed Init logs
+	// them all. It suits files that may still hold keys the program no
+	// longer reads.
 	WarnUnknownKeys
 	// IgnoreUnknownKeys ignores unknown keys silently, and unknown
 	// environment variables too, as suits a Set that reads a few of the
@@ -1013,8 +1015,9 @@ func (s *Set) newEnvs(b *base, batch []namedEnv) []namedEnv {
 // parsed; [Set.Reload] reads the files again.
 //
 // If a value cannot be read or fails a check, Init changes nothing. A YAML
-// error of syntax or type stops the reading of its file, as does a key
-// that is not a scalar; unknown keys and failed var checks are collected.
+// syntax error stops the reading of its file, as do a key that is not a
+// scalar and a mapping or list where the var takes another kind; a scalar
+// of the wrong kind, unknown keys and failed var checks are collected.
 // Required vars are reported, and the Set checks run, only once every
 // value is valid, so fixing the reported errors may reveal others. A
 // panic in a check or an unmarshaler reaches the caller of Init, which
@@ -1375,7 +1378,7 @@ func (s *Set) reload(ctx context.Context, first bool, what string) (res readResu
 		}
 		err = r.errs.err()
 		s.recordRead(err)
-		return readResult{err: err}
+		return readResult{err: err, warn: r.failedWarnings(first)}
 	}
 	if s.hooks != nil && s.hooks.afterRead != nil {
 		s.hooks.afterRead()
@@ -1529,7 +1532,7 @@ func (s *Set) applySources(ctx context.Context, r *sourcesRead, first bool) read
 		s.mu.Unlock()
 		err := errs.err()
 		s.recordRead(err)
-		return readResult{err: err}
+		return readResult{err: err, warn: r.failedWarnings(first)}
 	}
 	a, err := s.apply(updates, func() { s.files, s.checkRefused = r.files, false })
 	if err != nil {
@@ -1542,6 +1545,8 @@ func (s *Set) applySources(ctx context.Context, r *sourcesRead, first bool) read
 		s.mu.Lock()
 		warn.unknown = s.status.recordUnknownKeys(r.unknown, r.mode.track)
 		s.mu.Unlock()
+	} else if err != nil {
+		warn = r.failedWarnings(first)
 	}
 	if s.aliases && err == nil {
 		s.mu.Lock()
@@ -1572,6 +1577,19 @@ func (s *Set) applySources(ctx context.Context, r *sourcesRead, first bool) read
 type readWarnings struct {
 	unknown    []*Error
 	deprecated []aliasUse
+}
+
+// failedWarnings returns the warnings of r, a read that failed: if first
+// and the read warns about unknown keys (see unknownRead), all of them, as
+// a misspelt key may be why a setting is missing. Nothing records them
+// (see sourceStatus.recordUnknownKeys), so the first read that succeeds
+// logs them again and lists them in Status.
+func (r *sourcesRead) failedWarnings(first bool) readWarnings {
+	if !first || !r.mode.warn {
+		return readWarnings{}
+	}
+	_, keys := listUnknownKeys(r.unknown)
+	return readWarnings{unknown: keys}
 }
 
 // derive appends to updates the layers of e, a var that merges, that
@@ -2865,7 +2883,8 @@ const maxErrors = 100
 
 // An errorList collects up to maxErrors errors and counts the others.
 // Joined errors are added one by one, so that err returns one level of
-// errors, each an *Error except the count of the others.
+// errors, each an *Error except the count of the others. So is the joined
+// error of a var check (see checkParts).
 type errorList struct {
 	errs []error
 	more int
@@ -2885,11 +2904,58 @@ func (l *errorList) add(err error) {
 		l.more += m.n
 		return
 	}
+	if e, ok := err.(*Error); ok {
+		if parts := checkParts(e); parts != nil {
+			for _, p := range parts {
+				l.push(p)
+			}
+			return
+		}
+	}
+	l.push(err)
+}
+
+// push adds err as one error, or counts it once l holds maxErrors.
+func (l *errorList) push(err error) {
 	if len(l.errs) < maxErrors {
 		l.errs = append(l.errs, err)
 		return
 	}
 	l.more++
+}
+
+// checkParts returns one *Error per part of e, the problem of a var check
+// that returned errors joined, as errors.Join does (top level only), with
+// the key, source and origin of e, as runChecks does for a Set check. It
+// returns nil for any other e: a redacted check error is one problem.
+func checkParts(e *Error) []error {
+	c, ok := e.Err.(*checkError)
+	if !ok {
+		return nil
+	}
+	joined, ok := c.err.(interface{ Unwrap() []error })
+	if !ok {
+		return nil
+	}
+	prefix, found := "", e.msg == ""
+	if !found { // a message laid out as prefix + the error, as by Var.Override
+		prefix, found = strings.CutSuffix(e.msg, c.Error())
+	}
+	if !found {
+		return nil
+	}
+	var parts []error
+	for _, p := range joined.Unwrap() {
+		if p == nil {
+			continue
+		}
+		part := newError(e.Key, e.Source, e.Origin, &checkError{p})
+		if e.msg != "" {
+			part.msg = prefix + p.Error()
+		}
+		parts = append(parts, part)
+	}
+	return parts
 }
 
 // moreErrors is the count of the errors that an errorList does not report.

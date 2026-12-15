@@ -471,6 +471,38 @@ func TestNoChange(t *testing.T) {
 	}
 }
 
+// TestEqualAllocs checks that comparing the common types of settings
+// allocates nothing, so that an update that resolves many such vars does
+// not box two values per var. Before, each comparison converted both
+// values to interfaces.
+func TestEqualAllocs(t *testing.T) {
+	// Not parallel: AllocsPerRun counts the allocations of the whole process.
+	if raceEnabled {
+		t.Skip("-race allocates")
+	}
+	a, b := strings.Repeat("a", 40), strings.Repeat("a", 40)
+	for _, tt := range []struct {
+		name string
+		eq   func() bool
+	}{
+		{"string", func() bool { return equal(a, b) }},
+		{"bool", func() bool { return equal(true, true) }},
+		{"int", func() bool { return equal(8080, 8080) }},
+		{"int64", func() bool { return equal(int64(1)<<40, int64(1)<<40) }},
+		{"time.Duration", func() bool { return equal(5*time.Second, 5*time.Second) }},
+	} {
+		if !tt.eq() {
+			t.Errorf("%s: equal values compare unequal", tt.name)
+		}
+		if n := testing.AllocsPerRun(100, func() { tt.eq() }); n != 0 {
+			t.Errorf("%s: %v allocations per comparison, want 0", tt.name, n)
+		}
+	}
+	if equal("a", "b") || equal(1, 2) || equal(false, true) {
+		t.Error("different values compare equal")
+	}
+}
+
 // BenchmarkLoadCopies reads vars copied on each read: flat maps and lists,
 // alone, of a named type, and in a struct.
 func BenchmarkLoadCopies(b *testing.B) {

@@ -14,18 +14,52 @@ import (
 	"github.com/novabyte/midflight/internal/yaml"
 )
 
-// TestTypeErrorStopsFile checks the documented rule that a type error, like
-// a syntax error, stops the reading of its file.
-func TestTypeErrorStopsFile(t *testing.T) {
+// TestScalarErrorsKeepReading checks that a scalar of the wrong kind does
+// not stop the reading of its file, so a file's problems come at once,
+// also for a secret var; and that a syntax error, or a mapping or list of
+// the wrong kind, still stops it. Before, any YAML error stopped the
+// file, so five unquoted ids took five restarts to find.
+func TestScalarErrorsKeepReading(t *testing.T) {
 	t.Parallel()
-	path := writeFile(t, "a: x\nb: y\nzz: 1\n")
-	s := New(WithFiles(path), WithLogger(discard))
-	s.Define("a", 0, "")
-	s.Define("b", 0, "")
-	err := s.Init(t.Context())
-	wantError(t, err, ":1:4: a: yaml: cannot unmarshal")
-	if strings.Contains(err.Error(), "b:") || strings.Contains(err.Error(), "zz") {
-		t.Errorf("error %q, want only the first type error", err)
+	for _, tt := range []struct {
+		name, file string
+		want       []string
+	}{
+		{"scalars", "a: x\nb: y\nzz: 1\npin: z\nc: 3\n", []string{
+			`:1:4: a: yaml: cannot unmarshal YAML string "x" into Go int`,
+			`:2:4: b: yaml: cannot unmarshal YAML string "y" into Go int`,
+			`:3:1: unknown key "zz"`,
+			`:4:6: pin: invalid value (redacted)`,
+		}},
+		{"syntax error", "a: x\nb: \"1\nc: y\n", []string{
+			`:1:4: a: yaml: cannot unmarshal YAML string "x" into Go int`,
+			`:3:1: b: yaml: invalid indentation of double-quoted scalar`,
+		}},
+		{"mapping", "a: {x: 1}\nb: y\n", []string{
+			`:1:4: a: yaml: cannot unmarshal YAML mapping into Go int`,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeFile(t, tt.file)
+			s := New(WithFiles(path), WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+			for _, key := range []string{"a", "b", "c"} {
+				s.Define(key, 0, "")
+			}
+			s.Define("pin", 0, "", Secret())
+			var got []string
+			for e := range Errors(s.Init(t.Context())) {
+				got = append(got, e.Error())
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("errors %q, want %d", got, len(tt.want))
+			}
+			for i, w := range tt.want {
+				if !strings.Contains(got[i], w) {
+					t.Errorf("error %d is %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
 	}
 }
 

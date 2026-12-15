@@ -587,7 +587,9 @@ func (v *Var[T]) Override(ctx context.Context, value T, origin string) error {
 	if err := v.check(value); err != nil {
 		e := newErrorMsg(v.key, SourceOverride, origin, err, fmt.Sprintf("midflight: %s: %v", v.key, err))
 		v.set.metricRejected(v.key, SourceOverride, rejectReason(err), e)
-		return e
+		var errs errorList // one error per part of a joined check error
+		errs.add(e)
+		return errs.err()
 	}
 	return v.set.set(ctx, v, SourceOverride, staged{ok: true, value: value, origin: origin})
 }
@@ -1423,9 +1425,20 @@ func (v *Var[T]) appendObservers(list []deliverer) []deliverer {
 //
 // For an interface type T, such as that of the Var[any] of a field bound
 // from its tag (see Var.typ), the rules apply to the values held. It
-// calls no other method of the values.
+// calls no other method of the values. The common types of settings are
+// compared without converting them to interfaces, which would allocate.
 func equal[T any](a, b T) bool {
 	switch x := any(&a).(type) { // the type T itself, without converting a and b to interfaces
+	case *string:
+		return *x == *any(&b).(*string)
+	case *bool:
+		return *x == *any(&b).(*bool)
+	case *int:
+		return *x == *any(&b).(*int)
+	case *int64:
+		return *x == *any(&b).(*int64)
+	case *time.Duration:
+		return *x == *any(&b).(*time.Duration)
 	case *float64:
 		y := *any(&b).(*float64)
 		return *x == y || *x != *x && y != y

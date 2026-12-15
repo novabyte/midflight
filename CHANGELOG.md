@@ -9,9 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** Environment variables, `EnvFile` files and `Tx.Patch` no longer split lists at commas, as flags already did not: `MYAPP_TAGS=b,c` is one item. Write `MYAPP_TAGS='[b, c]'` for several. Before, a value holding commas, such as a database address with several hosts, was split into items silently.
-- A Set or Group check that returns `errors.Join(a, b)` reports two errors, each naming the vars the check read, instead of one error over two lines.
+- A Set or Group check that returns `errors.Join(a, b)` reports two errors, each naming the vars the check read, instead of one error over two lines. So does the check of a var, from any source and from `Override`, each error with the key and origin of the var. The redacted error of a secret var stays one.
+- A scalar of the wrong kind in a file, such as an unquoted number for a string, no longer stops the reading of the file: `Init` and `Reload` report all such mistakes at once, where each used to take another run to find. A syntax error, or a mapping or list where a var takes another kind, still stops it.
+- A failed `Init` logs the unknown keys of its files at Warn, as the first successful read does, since a misspelt section name may be why a `Required` setting is missing. They are listed in `Status.UnknownKeys` once a read succeeds.
 - When a var cannot read an environment variable that Kubernetes set for a service, such as `MYAPP_SERVER_PORT=tcp://10.0.0.11:8080` for a service named `myapp-server`, the error adds a hint: set `enableServiceLinks: false` or rename the service. "Sources and precedence" in the package docs explains the clash.
-- `Define` and `Bind` allocate less: a config of 250 settings loads with 8% fewer allocations.
+- `Define` and `Bind` allocate less: a config of 250 settings loads with 8% fewer allocations. Updates allocate less too, as string, bool, int, int64 and `time.Duration` values are compared without boxing them.
 
 ## [0.10.0] - 2026-12-15
 

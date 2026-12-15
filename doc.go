@@ -164,6 +164,9 @@
 //     applied. Define panics if the default fails one.
 //   - Those of a struct or map var run on its merged value, at Init and
 //     whenever the files change.
+//   - A check reports several problems by returning them joined, as
+//     errors.Join does: each is then an error of its own, with the key and
+//     origin of the var. The redacted error of a secret var stays one.
 //
 // [Required] makes Init fail unless a source other than the default sets
 // the var, with an error that wraps [ErrRequired]. Every later update keeps
@@ -378,10 +381,11 @@
 //
 //   - [RejectUnknownKeysOnReload], the default. Startup (the first read that
 //     succeeds) lists them in [Status].UnknownKeys and logs them at Warn, so
-//     an older binary starts on files written for a newer one. A later
-//     reload fails only on a key that the last successful read did not have
-//     (the same key in the same file), such as a typo in an edited file. The
-//     keys it accepts are not logged again.
+//     an older binary starts on files written for a newer one. A failed
+//     Init logs them too, as a misspelt key may be why a setting is
+//     missing. A later reload fails only on a key that the last successful
+//     read did not have (the same key in the same file), such as a typo in
+//     an edited file. The keys it accepts are not logged again.
 //   - [RejectUnknownKeys]: errors, at Init too.
 //   - [WarnUnknownKeys]: warnings, each logged once while it stays.
 //   - [IgnoreUnknownKeys]: ignored, and unknown environment variables too.
@@ -526,11 +530,12 @@
 // An update that fails changes nothing. Init and Reload return all the
 // problems they find, at most 100 then a count, joined; each is an
 // [*Error] with its key, source and origin, and [Errors] lists them. A YAML
-// error stops the reading of its file, and the Set checks run once every
-// value is valid, so fixing the problems may reveal others (see
-// [Set.Init]). Text quoted from files is escaped and cut to 100 bytes, so
-// errors stay short and on one line. Test with errors.Is for
-// [ErrRequired], [ErrRestartOnly], [ErrUnknownKey] and the context errors.
+// syntax error stops the reading of its file, but a scalar of the wrong
+// kind does not, and the Set checks run once every value is valid, so
+// fixing the problems may reveal others (see [Set.Init]). Text quoted from
+// files is escaped and cut to 100 bytes, so errors stay short and on one
+// line. Test with errors.Is for [ErrRequired], [ErrRestartOnly],
+// [ErrUnknownKey] and the context errors.
 //
 // Code that an update runs, such as a Set check, must not make updates or
 // call Init, Reload or [Set.Sync]. Observers and the [Set.OnOverride] and

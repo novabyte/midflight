@@ -6,6 +6,7 @@ package midflight
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -57,6 +58,94 @@ func TestChecks(t *testing.T) {
 	for _, err := range []error{window.Override(t.Context(), 0, ""), url.Override(t.Context(), "", ""), nonNeg.Override(t.Context(), 0, ""), format.Override(t.Context(), "text", "")} {
 		if err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// TestVarCheckJoined checks that a var check that returns errors joined, as
+// errors.Join does, gives one error per part, each with the key and origin
+// of the var, as a Set check does: from a file, the environment and
+// Override. Only the top level is split, and the redacted error of a
+// secret var stays one. Before, the parts made one error over several
+// lines, at the position of the whole value.
+func TestVarCheckJoined(t *testing.T) {
+	t.Parallel()
+	entries := Check(func(m map[string]int) error {
+		var errs []error
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			if m[k] < 0 {
+				errs = append(errs, fmt.Errorf("%s: %d is negative", k, m[k]))
+			}
+		}
+		return errors.Join(errs...)
+	})
+	both := Check(func(n int) error {
+		if n < 0 {
+			return errors.Join(errors.New("is negative"), nil, errors.New("is odd"))
+		}
+		return nil
+	})
+	fsys := fstest.MapFS{"c.yaml": {Data: []byte("zones:\n  a: -1\n  b: 2\n  c: -3\n")}}
+	env := map[string]string{"VCJ_N": "-1", "VCJ_WRAPPED": "1", "VCJ_PIN": "-1"}
+	s := New(WithFS(fsys), WithFiles("c.yaml"), WithEnvPrefix("VCJ"), WithLookupEnv(mapEnv(env)), WithLogger(discard))
+	s.Define("zones", map[string]int{}, "", entries)
+	s.Define("n", 0, "", both)
+	s.Define("wrapped", 0, "", Check(func(n int) error {
+		if n == 0 {
+			return nil
+		}
+		return fmt.Errorf("wrapped: %w", errors.Join(errors.New("x"), errors.New("y")))
+	}))
+	s.Define("pin", 0, "", Secret(), both)
+	var msgs []string
+	for e := range Errors(s.Init(t.Context())) {
+		msgs = append(msgs, e.Error())
+	}
+	want := []string{
+		"midflight: c.yaml:2:3: zones: a: -1 is negative",
+		"midflight: c.yaml:2:3: zones: c: -3 is negative",
+		"midflight: $VCJ_N: n: is negative",
+		"midflight: $VCJ_N: n: is odd",
+		"midflight: $VCJ_WRAPPED: wrapped: wrapped: x\ny",
+		"midflight: $VCJ_PIN: pin: invalid value (redacted)",
+	}
+	if !slices.Equal(msgs, want) {
+		t.Fatalf("Init errors %q, want %q", msgs, want)
+	}
+}
+
+// TestVarCheckJoinedOverride checks the errors of Override for a var check
+// that returns errors joined, and for a secret var, whose error stays one.
+func TestVarCheckJoinedOverride(t *testing.T) {
+	t.Parallel()
+	both := Check(func(n int) error {
+		if n < 0 {
+			return errors.Join(errors.New("is negative"), errors.New("is odd"))
+		}
+		return nil
+	})
+	s := New(WithLogger(discard))
+	n := s.Define("n", 0, "", both, Dynamic())
+	pin := s.Define("pin", 0, "", Secret(), both, Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		v    *Var[int]
+		want []string
+	}{
+		{n, []string{"midflight: n: is negative", "midflight: n: is odd"}},
+		{pin, []string{"midflight: pin: invalid value (redacted)"}},
+	} {
+		var msgs []string
+		for e := range Errors(tt.v.Override(t.Context(), -1, "admin")) {
+			if e.Key != tt.v.Key() || e.Source != SourceOverride || e.Origin != "admin" {
+				t.Errorf("error %q has key %q, source %v and origin %q", e, e.Key, e.Source, e.Origin)
+			}
+			msgs = append(msgs, e.Error())
+		}
+		if !slices.Equal(msgs, tt.want) {
+			t.Errorf("Override errors %q, want %q", msgs, tt.want)
 		}
 	}
 }

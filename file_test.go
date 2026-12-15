@@ -741,6 +741,64 @@ func TestWarnUnknownKeys(t *testing.T) {
 	}
 }
 
+// TestUnknownKeysFailedInit checks that an Init that fails logs the unknown
+// keys of its files, as a misspelt section may be why a Required var is not
+// set, whether a var or a Set check refused the values, without listing
+// them in Status.UnknownKeys; and that the first read that succeeds logs
+// and lists them. Before, a failed Init never showed them, so a misspelt
+// section gave only errors about the settings it was meant to set.
+func TestUnknownKeysFailedInit(t *testing.T) {
+	t.Parallel()
+	var logs syncBuffer
+	path := writeFile(t, "dashbord:\n  key: k\n")
+	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
+	s.Define("dashboard.key", "", "", Required())
+	wantError(t, s.Init(t.Context()), "dashboard.key: required")
+	typo := unknownKeyRecords([3]string{"dashbord", path + ":1:1", `unknown key "dashbord"`})
+	if got := warnLines(logs.String()); got != typo {
+		t.Errorf("warnings of the failed Init:\n%s\nwant:\n%s", got, typo)
+	}
+	if st := s.Status(); st.UnknownKeys != nil {
+		t.Errorf("after the failed Init: UnknownKeys %q", st.UnknownKeys)
+	}
+	logs = syncBuffer{}
+	replaceFile(t, path, "dashbord:\n  key: k\ndashboard:\n  key: k\n")
+	if err := s.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := warnLines(logs.String()); got != typo {
+		t.Errorf("warnings of the first read that succeeds:\n%s\nwant:\n%s", got, typo)
+	}
+	if st := s.Status(); !slices.Equal(st.UnknownKeys, []string{path + `: "dashbord"`}) {
+		t.Errorf("after the first read: UnknownKeys %q", st.UnknownKeys)
+	}
+
+	// A Set check that refuses the values; RejectUnknownKeys makes the keys
+	// errors, not warnings.
+	logs = syncBuffer{}
+	path = writeFile(t, "min: 5\nmax: 1\nextra: 1\n")
+	s = New(WithFiles(path), WithLogger(textLogger(&logs, false)))
+	lo, hi := s.Define("min", 0, ""), s.Define("max", 0, "")
+	s.Check(func(snap *Snapshot) error {
+		if lo.In(snap) > hi.In(snap) {
+			return errors.New("min exceeds max")
+		}
+		return nil
+	})
+	wantError(t, s.Init(t.Context()), "min exceeds max")
+	extra := unknownKeyRecords([3]string{"extra", path + ":3:1", `unknown key "extra"`})
+	if got := warnLines(logs.String()); got != extra {
+		t.Errorf("warnings of the Init refused by a Set check:\n%s\nwant:\n%s", got, extra)
+	}
+	logs = syncBuffer{}
+	strict := New(WithFiles(path), WithUnknownKeys(RejectUnknownKeys), WithLogger(textLogger(&logs, false)))
+	strict.Define("min", 0, "")
+	wantError(t, strict.Init(t.Context()), `unknown key "max"`, `unknown key "extra"`)
+	if got := warnLines(logs.String()); got != "" {
+		t.Errorf("warnings with RejectUnknownKeys:\n%s", got)
+	}
+}
+
 // TestRejectUnknownKeysOnReload checks the default unknown keys policy.
 // Init warns about unknown keys and fields, lists them in
 // Status.UnknownKeys, and succeeds. A reload accepts the unknown keys the
@@ -835,12 +893,17 @@ func TestRejectUnknownKeysOnReload(t *testing.T) {
 	}
 
 	// The first successful read after a failed Init counts as startup: it
-	// warns, and later reloads accept its keys.
+	// warns, as the failed Init did, and later reloads accept its keys.
 	var startLogs syncBuffer
 	path = writeFile(t, "port: x\nold: 1\n")
 	s = New(WithFiles(path), WithLogger(textLogger(&startLogs, false)))
 	port = s.Define("port", 80, "", Dynamic())
 	wantError(t, s.Init(t.Context()), path+`:1:7: port: yaml: cannot unmarshal YAML string "x" into Go int`)
+	old := unknownKeyRecords([3]string{"old", path + ":2:1", `unknown key "old"`})
+	if got := warnLines(startLogs.String()); got != old {
+		t.Errorf("warnings of the failed Init:\n%s\nwant:\n%s", got, old)
+	}
+	startLogs = syncBuffer{}
 	replaceFile(t, path, "port: 3\nold: 1\n")
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
@@ -849,8 +912,8 @@ func TestRejectUnknownKeysOnReload(t *testing.T) {
 	if st := s.Status(); !slices.Equal(st.UnknownKeys, []string{path + `: "old"`}) || !st.OK() {
 		t.Errorf("after the first read: UnknownKeys %q; OK %v", st.UnknownKeys, st.OK())
 	}
-	if got, want := warnLines(startLogs.String()), unknownKeyRecords([3]string{"old", path + ":2:1", `unknown key "old"`}); got != want {
-		t.Errorf("warnings of the first read:\n%s\nwant:\n%s", got, want)
+	if got := warnLines(startLogs.String()); got != old {
+		t.Errorf("warnings of the first read:\n%s\nwant:\n%s", got, old)
 	}
 	replaceFile(t, path, "port: 4\nold: 1\n")
 	if err := s.Reload(t.Context()); err != nil {

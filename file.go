@@ -438,12 +438,13 @@ func (w *walker) document() error {
 var errStop = errors.New("stop")
 
 // A walker reads the values of a YAML file by following the tree of keys.
-// It stops at the first YAML error, after which the decoder cannot go on,
-// and collects the other errors. A read that warns about unknown keys
-// collects them in unknown (nil otherwise). For old keys (see Alias),
-// given records the vars whose key the file gives (nil if the Set has no
-// old keys), old the values read at old keys (see useOldKeys), and uses
-// the old keys found.
+// It stops at the first YAML error after which the decoder cannot go on,
+// such as a syntax error, and collects the other errors, those of scalars
+// of the wrong kind included (see walker.skipScalar). A read that warns
+// about unknown keys collects them in unknown (nil otherwise). For old
+// keys (see Alias), given records the vars whose key the file gives (nil
+// if the Set has no old keys), old the values read at old keys (see
+// useOldKeys), and uses the old keys found.
 type walker struct {
 	s       *Set
 	path    string
@@ -649,7 +650,9 @@ func (w *walker) use(e entry, st staged) {
 // read reads the value of a var at path, its key or one of its old keys,
 // onto the value of the files before. A null, explicit or an empty node,
 // gives none (st.ok is false), so the files before or the default apply
-// (see "Sources and precedence" in the package docs).
+// (see "Sources and precedence" in the package docs). The error of a
+// scalar that does not stop the file (see skipScalar) is collected, and
+// gives no value.
 func (w *walker) read(e entry, path string) (staged, error) {
 	b := e.common()
 	if w.unknown != nil {
@@ -661,12 +664,41 @@ func (w *walker) read(e entry, path string) (staged, error) {
 		_, err = w.dec.ReadToken() // provides no value
 		return staged{}, err
 	}
+	scalar := false
+	if err == nil {
+		switch tok.Kind() {
+		case yamltext.KindFalse, yamltext.KindTrue, yamltext.KindString, yamltext.KindNumber:
+			scalar = true
+		}
+	}
+	depth, off := w.dec.StackDepth(), w.dec.InputOffset()
 	v, err := e.decode(w.dec, w.vals[b.index])
 	origin := positionOrigin(w.path, pos)
 	if err != nil {
-		return staged{}, yamlErrorAt(w.path, b, path, err)
+		ferr := yamlErrorAt(w.path, b, path, err)
+		if scalar && w.skipScalar(depth, off, err) {
+			w.errs.add(ferr)
+			return staged{}, nil
+		}
+		return staged{}, ferr
 	}
 	return staged{ok: true, value: v, origin: origin}, nil
+}
+
+// skipScalar reports whether the walker can go on after err, the error of
+// a scalar value that the decoder was at depth depth and input offset off
+// before reading: an error of its meaning, such as a scalar of the wrong
+// kind, leaves the decoder whole once the scalar is read, which it reads
+// if the error came before. A syntax error stops the file, so that the
+// problems of a file come at once, except those after a syntax error.
+func (w *walker) skipScalar(depth int, off int64, err error) bool {
+	if _, syntax := errors.AsType[*yamltext.SyntacticError](err); syntax || w.dec.StackDepth() != depth {
+		return false
+	}
+	if w.dec.InputOffset() == off { // the scalar is not read yet
+		return w.dec.SkipValue() == nil
+	}
+	return true
 }
 
 // oldKey reads the value of the var of n, an old key (see Alias) at the
