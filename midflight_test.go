@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -616,8 +617,8 @@ func TestUpdateAllocs(t *testing.T) {
 		})
 	}
 	small, large := reload(10), reload(20)
-	if small > 227 || large-small > 188 {
-		t.Errorf("Reload of 10 groups allocates %v times (at most 227), of 10 more %v times more (at most 188)", small, large-small)
+	if small > 224 || large-small > 188 {
+		t.Errorf("Reload of 10 groups allocates %v times (at most 224), of 10 more %v times more (at most 188)", small, large-small)
 	}
 	// A Set without a logger, whose default logger drops the Info and
 	// trace records of an override, must allocate no more than one with a
@@ -764,37 +765,125 @@ func TestInfoJSON(t *testing.T) {
 	}
 }
 
-// TestPanicsInUserCode checks that a recovered panic in a check leaves
-// nothing locked, and that a check panicking on the default makes Define
-// panic with a string.
-func TestPanicsInUserCode(t *testing.T) {
+// TestPanicsReachCaller checks that the panic of a var check, a Set check
+// or an unmarshaler reaches the caller of Var.Override, Set.Update,
+// Reload, Init or a flag, with its own value, and leaves the Set as it
+// was: the same Snapshot and values, no lock held, and a later Override
+// and Reload applied. A check that panics on the default makes Define
+// panic with its own value. Before, the Set recovered these panics and
+// returned them as errors.
+func TestPanicsReachCaller(t *testing.T) {
 	t.Parallel()
-	path := writeFile(t, "a: 1\n")
-	s := New(WithFiles(path), WithLogger(discard))
-	a := s.Define("a", 0, "", Check(func(v int) error {
-		if v == 2 {
-			panic("check")
+	const good = "a: 1\nb: x\n"
+	newSet := func(t *testing.T, content string) (s *Set, fsys fstest.MapFS, a *Var[int], b *Var[panicText]) {
+		fsys = fstest.MapFS{"c.yaml": {Data: []byte(content)}}
+		s = New(WithFS(fsys), WithFiles("c.yaml"), WithFlags(newFlags()), WithLogger(discard))
+		a = s.Define("a", 0, "", Dynamic(), Check(checkBug))
+		b = s.Define("b", panicText("d"), "", Dynamic())
+		s.Check(func(snap *Snapshot) error {
+			if a.In(snap) == 12 {
+				panic("set check bug")
+			}
+			return nil
+		})
+		return s, fsys, a, b
+	}
+	// unchanged checks that s holds the values of good and its Snapshot
+	// snap, and that nothing is left locked or set.
+	unchanged := func(t *testing.T, s *Set, snap *Snapshot, a *Var[int], b *Var[panicText]) {
+		t.Helper()
+		if s.Snapshot() != snap {
+			t.Error("the Snapshot changed")
 		}
-		return nil
-	}), Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	replaceFile(t, path, "a: 2\n")
-	wantPanic(t, s.Reload(t.Context()), "check", "a", path+":1:4")
-	replaceFile(t, path, "a: 3\n")
-	if err := s.Reload(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantValue(t, a, 3, SourceFile)
-	for range s.All() {
-	}
-	defer func() {
-		if r, ok := recover().(string); !ok || r != "midflight: invalid default value for b: panic: default" {
-			t.Errorf("recovered %v", r)
+		wantValue(t, a, 1, SourceFile)
+		wantValue(t, b, "x", SourceFile)
+		for name, mu := range map[string]interface {
+			TryLock() bool
+			Unlock()
+		}{"readMu": s.readMu, "updateMu": s.updateMu, "mu": &s.mu} {
+			if !mu.TryLock() {
+				t.Errorf("%s left locked", name)
+				continue
+			}
+			mu.Unlock()
 		}
-	}()
-	New().Define("b", 0, "", Check(func(int) error { panic("default") }))
+	}
+	for _, tt := range []struct {
+		name   string
+		want   string // the panic value
+		update func(t *testing.T, s *Set, fsys fstest.MapFS, a *Var[int])
+	}{
+		{"Override var check", "check bug", func(t *testing.T, _ *Set, _ fstest.MapFS, a *Var[int]) {
+			a.Override(t.Context(), 13, "admin")
+		}},
+		{"Override Set check", "set check bug", func(t *testing.T, _ *Set, _ fstest.MapFS, a *Var[int]) {
+			a.Override(t.Context(), 12, "admin")
+		}},
+		{"Update var check", "check bug", func(t *testing.T, s *Set, _ fstest.MapFS, a *Var[int]) {
+			s.Update(t.Context(), "admin", func(tx *Tx) error {
+				tx.Override(a, 13)
+				return nil
+			})
+		}},
+		{"Update unmarshaler", "unmarshal bug", func(_ *testing.T, s *Set, _ fstest.MapFS, _ *Var[int]) {
+			patch(s, "b", "boom", "admin")
+		}},
+		{"Reload var check", "check bug", func(t *testing.T, s *Set, fsys fstest.MapFS, _ *Var[int]) {
+			setFile(fsys, "c.yaml", "a: 13\nb: y\n")
+			s.Reload(t.Context())
+		}},
+		{"Reload Set check", "set check bug", func(t *testing.T, s *Set, fsys fstest.MapFS, _ *Var[int]) {
+			setFile(fsys, "c.yaml", "a: 12\nb: y\n")
+			s.Reload(t.Context())
+		}},
+		{"Reload unmarshaler", "unmarshal bug", func(t *testing.T, s *Set, fsys fstest.MapFS, _ *Var[int]) {
+			setFile(fsys, "c.yaml", "a: 2\nb: boom\n")
+			s.Reload(t.Context())
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, fsys, a, b := newSet(t, good)
+			s.flags.Parse(nil)
+			if err := s.Init(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			snap := s.Snapshot()
+			wantPanicMsg(t, tt.want, func() { tt.update(t, s, fsys, a) })
+			unchanged(t, s, snap, a, b)
+			if err := a.Override(t.Context(), 2, "admin"); err != nil {
+				t.Fatalf("Override after the panic: %v", err)
+			}
+			setFile(fsys, "c.yaml", "a: 1\nb: z\n")
+			if err := s.Reload(t.Context()); err != nil {
+				t.Fatalf("Reload after the panic: %v", err)
+			}
+			wantValue(t, a, 2, SourceOverride)
+			wantValue(t, b, "z", SourceFile)
+		})
+	}
+	t.Run("Init and flag", func(t *testing.T) {
+		t.Parallel()
+		s, fsys, a, b := newSet(t, "a: 1\nb: boom\n")
+		wantPanicMsg(t, "unmarshal bug", func() { s.flags.Set("b", "boom") })
+		s.flags.Parse(nil)
+		wantPanicMsg(t, "unmarshal bug", func() { s.Init(t.Context()) })
+		if s.Status().Loaded {
+			t.Error("loaded after a panic in Init")
+		}
+		wantValue(t, a, 0, SourceDefault)
+		setFile(fsys, "c.yaml", good)
+		if err := s.Reload(t.Context()); err != nil { // the first read, as after a failed Init
+			t.Fatal(err)
+		}
+		unchanged(t, s, s.Snapshot(), a, b)
+	})
+	t.Run("default", func(t *testing.T) {
+		t.Parallel()
+		wantPanicMsg(t, "default bug", func() {
+			New().Define("b", 0, "", Check(func(int) error { panic("default bug") }))
+		})
+	})
 }
 
 // TestDefinePanicLeavesSet checks that a recovered panic in Define changes

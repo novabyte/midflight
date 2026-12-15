@@ -126,11 +126,8 @@
 //     flags are parsed. [Set.Check] and [Group.Check] panic once Init has
 //     been called. Init fails if the flags are not parsed, or if called
 //     twice.
-//   - Until Init, every var has its default. Init warns about each var read
-//     before it, by Load, [Group.Load] (for each field), [Ref.Load] or In,
-//     whose value it changes. The reads of checks during Init, and of the
-//     first call of a [Set.Observe] observer, do not count. Only
-//     [Status].Loaded reports a missing Init.
+//   - Until Init, every var has its default. Only [Status].Loaded reports a
+//     missing Init.
 //   - Flags and overrides given before Init are checked with the checks of
 //     their var, then staged. A later override or clear of a var only
 //     changes what Init applies for it.
@@ -174,7 +171,7 @@
 // Set checks validate vars that depend on each other. [Group.Check] gets
 // the struct of a group: prefer it, as it cannot read the running values by
 // mistake. [Set.Check] gets the [Snapshot] of the update, and must read each
-// var with In. The Set checks run at Init and on every update (once per
+// var with In. Every Set check runs at Init and on every update (once per
 // [Set.Update]), after the var checks, in order, one update at a time. If
 // one fails, the update fails with all their errors and changes nothing.
 // Each error names the vars that its check read from a source other than
@@ -187,21 +184,9 @@
 // and are redacted only if that section has a secret field. Check rules
 // that span sections with Set.Check, reading the fields with [Ref.In].
 //
-//   - Skipping: an update skips a check if no var that it read with In in
-//     its last run, which passed, changes. So a check must be deterministic,
-//     and read what it checks only with In. A check that read no var, or
-//     that failed, runs on every update, and every check runs on the first
-//     successful read.
-//   - Load: [Var.Load], [Ref.Load] and Group.Load return the running
-//     values, not those of the update. A check that calls them on a var of its Set fails the
-//     update, at Init and in every later run that takes the branch that
-//     calls them, with an error that names the vars it loaded and shows no
-//     value. Only the calls made by the goroutine that runs the check
-//     count: the reads of other goroutines meanwhile, such as the checks
-//     of another Set, are not mistaken for it. A check that needs the
-//     running values reads [Set.Snapshot], and the same vars with In. The
-//     vars of another Set are not part of the update, so a check may Load
-//     them.
+//   - Load: [Var.Load], [Ref.Load] and Group.Load in a check read the
+//     running values, not those of the update. A check that compares the
+//     two reads the running values from [Set.Snapshot], with In.
 //   - Restart: a reload (Reload, Watch, Signal) also runs every Set check
 //     on the values that a restart would apply: the sources as they are now
 //     (a restart-only var takes its new value), the overrides made before
@@ -212,15 +197,17 @@
 //   - Retry: Watch reads a version of the files that a Set check refused
 //     again when an override is made or cleared, or a file changes.
 //
-// A check that panics fails the update. A Set check runs while its update
-// holds the lock of the updates, so one that changes values or reloads gets
-// [ErrReentrant]. The var checks of the values of the files and the
-// environment run while a reload reads them, before it takes that lock:
-// one that reloads gets ErrReentrant, and one that makes an override
-// applies it before the reload. The errors of checks that read a secret with In, or that
-// get a group with a secret field, are redacted, so an admin endpoint may
-// return the error of an override to its client (see "Secrets" for what is
-// not protected).
+// The panic of a check reaches the caller of the update, which applies
+// nothing (see "Errors and panics"). The Set checks, and the var checks
+// of the changes of [Set.Update] and of the sources of a struct or map var
+// read again onto new files, run while the update holds the lock of the
+// updates, so they must not make updates (see "Errors and panics"). The
+// var checks of the values of the files and the environment run while a
+// reload reads them, before it takes that lock: one may make an override,
+// which applies before the reload, but must not call Init or Reload. The
+// errors of checks that read a secret with In, or that get a group with a
+// secret field, are redacted, so an admin endpoint may return the error of
+// an override to its client (see "Secrets" for what is not protected).
 //
 // # Reading values
 //
@@ -231,18 +218,18 @@
 //
 // Reads return copies: the slices, maps and pointers that Load, In, Info,
 // [Set.All], a group or an observer return belong to the caller. Values that
-// need no copy, such as numbers, are read without allocating. The copy
-// follows the exported structure of the value, and copies unexported fields
-// as they are. The values given to the Set, such as a default or an
+// need no copy, such as numbers, strings and structs of them, are read
+// without allocating. The copy follows the exported fields of structs. It
+// shares the values of unexported fields and of fields tagged yaml:"-",
+// such as a *tls.Config that the program sets, so these must not be
+// modified. The values given to the Set, such as a default or an
 // override, are copied too.
 //
-// The Set calls no Clone or Equal method of a value by itself. A type that
-// keeps its state in unexported fields, such as *tls.Config, needs a copy
-// function from [WithClone]: Define and Bind panic for a type with a Clone
-// method and unexported fields that has none. An update changes a value only
-// if it differs, by reflect.DeepEqual or the function of [WithEqual]. The
-// exceptions: a time.Time var is compared with its Equal method, a float
-// NaN equals NaN, and a [Redacted] is compared by the value it holds.
+// The Set calls no method of a value to copy or compare it, not even Clone
+// or Equal. An update changes a value only if it differs, by
+// reflect.DeepEqual. The exceptions: a time.Time var is compared with its
+// Equal method, a float NaN equals NaN, and a [Redacted] is compared by
+// the value it holds.
 //
 // # Observing changes
 //
@@ -263,12 +250,13 @@
 //     is logged and reported to Changed and OnOverride, then each observer
 //     is called at most once, with the latest values. Values changed
 //     together, as by one Reload, also give one call.
-//   - Past 1024 waiting updates, later ones are folded into one, so writers
-//     never wait and memory stays bounded by the number of vars. A fold
-//     keeps the latest change of each var, and its latest override
-//     operation, delivered in one OnOverride call per origin. The logs and
-//     Changed then get one change per var. The Set logs a warning, once
-//     per episode, and calls MetricsHooks.Folded.
+//   - Past 1024 waiting updates, or 65,536 waiting changes, later ones are
+//     folded into one, so writers never wait and memory stays bounded by
+//     the number of vars. A fold keeps the latest change of each var, and
+//     its latest override operation, delivered in one OnOverride call per
+//     origin. The logs and Changed then get one change per var. The
+//     update that starts an episode of folding logs a warning, and each
+//     update that folds calls MetricsHooks.Folded before it returns.
 //   - The calls of one observer never overlap. An observer may change vars,
 //     but must return quickly, as it delays every later update of its Set.
 //
@@ -277,9 +265,8 @@
 // Init is done first, Init returns an error that wraps ctx.Err() and says
 // that the config was applied but its observers had not finished; the
 // panics of those observers are then logged, not returned. [Set.Sync] waits
-// for the updates applied before it. While updates wait to be delivered,
-// Sync returns an error that wraps [ErrReentrant] if called on the
-// delivering goroutine or by code that an update runs.
+// for the updates applied before it, whose values Load may show, so an
+// observer must not call it (see "Errors and panics").
 //
 // # Overrides and clusters
 //
@@ -355,26 +342,22 @@
 //   - Integers with leading zeros, such as 0644, are refused: write 0o644.
 //
 // A file is found through symbolic links. It holds at most 4 MiB (see
-// [WithMaxFileSize]), and its aliases may expand to four times that. An
-// alias must not copy the value of a secret var. File permissions are not
-// checked. A file must be a regular file, except at Init: a named pipe or
-// a character device, as in -config <(gen-config) or -config /dev/stdin,
-// is read once, to its end. Later reads keep its content, and [Watch]
-// does not poll it, so its values change only with a restart.
+// [WithMaxFileSize]), and its aliases may expand to four times that. A
+// document holds at most 64 %TAG directives, and its aliases may expand to
+// at most 1,048,576 YAML tokens (roughly, values), however short. An
+// alias copies the value it refers to, also that of a secret var. File
+// permissions are not checked.
 //
-//   - A named pipe made with mkfifo that no writer has opened yet is read
-//     once a writer opens it, as other programs read one. Init waits for
-//     the writer until its context is done, then fails with the error of
-//     its context, so a pipe that never gets a writer blocks an Init whose
-//     context is never done. The next read waits for a writer again.
-//   - A pipe is opened only once: if Init stops while it reads one, the
-//     read goes on, and the next read waits for it and gets what it gives.
-//     Without a size limit, that read stops with Init instead, and every
-//     later read fails, until a restart.
-//
-// A directory, a socket or another kind of file is an error, and so are
-// pipes and devices in the file system of [WithFS] and the files of
-// [EnvFile].
+// A named pipe or a character device, as in -config <(gen-config),
+// -config /dev/stdin or a FIFO made with mkfifo, is read once, to its end,
+// by the first read (Init, or the next read if Init did not read it).
+// Later reads keep its content, and [Watch] does not poll it, so its
+// values change only with a restart. A FIFO that no writer has opened yet
+// is waited for, until the context of the read is done. A read stopped by
+// its context loses what it read of the pipe, and the next read opens the
+// pipe again. After the first successful read, a pipe or a device that
+// replaces a file is an error. A directory, a socket or another kind of
+// file is always an error.
 //
 // An unknown key names no var nor struct field. [WithUnknownKeys] sets the
 // policy, and the errors wrap [ErrUnknownKey]:
@@ -404,10 +387,9 @@
 //   - A field whose type is a struct, or a pointer to one, is a section:
 //     Bind binds its fields by the same rules, under its key, and its usage
 //     tag is its heading in the help. A struct that reads itself, such as
-//     time.Time or a type with an UnmarshalText method, a [Redacted] and a
-//     type copied by a [WithClone] function are not sections; neither are
-//     maps, slices and interfaces. The fields of a nil section pointer have
-//     their zero values as defaults.
+//     time.Time or a type with an UnmarshalText method, and a [Redacted]
+//     are not sections; neither are maps, slices and interfaces. The
+//     fields of a nil section pointer have their zero values as defaults.
 //   - A field is a setting if it is given with [Field], with its usage and
 //     options, or if it has a usage tag. Every other exported field needs
 //     [Skip] or the yaml tag "-", so a field added later cannot be left out
@@ -476,7 +458,9 @@
 // local development and tests may poll every 100ms.
 //
 // A failed reload is logged and keeps the values; it does not stop the
-// updater. A reload in progress stops with the context of its updater.
+// updater. Watch and Signal also recover the panics of the program's code
+// that they call (see "Errors and panics"). A reload in progress stops
+// with the context of its updater.
 // Reloads run one at a time, from the read of their files to the update
 // that applies them, so the newest files win. A reload reads the files
 // before it takes the lock of the updates, so overrides do not wait for
@@ -486,9 +470,10 @@
 //
 // # Secrets
 //
-// A [Secret] var never shows its value in the output of midflight: the
-// logs, the errors (also of the checks that read it), [Var.String] and
-// %#v, [Info], [Set.All], the help, its flag, [Status] or recovered panics.
+// Midflight leaves the value of a [Secret] var out of its own output, with
+// the exceptions listed below: the logs, the errors (also of the checks
+// that read it), [Var.String] and %#v, [Info], [Set.All], the help, its
+// flag, [Status] and the recovered panics of its observers.
 // A [Redacted] value also keeps it out of the program's own output: it
 // prints, logs and encodes as "[redacted]", and a var of type Redacted is
 // secret. So a program can log a whole config struct:
@@ -507,11 +492,16 @@
 //   - Load, In and observers return the value.
 //   - The operations of [Set.OnOverride] and [Set.Overrides] carry it as
 //     text, for other nodes. Never log them, and send them encrypted.
-//   - A Set check that reads it through Set.Snapshot, or from another Set,
-//     must not show it in its error. One that reads it with Load fails
-//     with an error that does not show it (see "Checks").
+//   - A Set check that reads it with Load, through Set.Snapshot, or from
+//     another Set, must not show it in its error (see "Checks").
+//   - The panic of a reload that [Watch] or [Signal] recovers shows its
+//     value and stack in the log, as a crash would print them; Status and
+//     MetricsHooks.Read get neither. Checks and unmarshalers must not
+//     panic with it.
 //   - Only a whole var is secret: a struct with a secret field must be
 //     secret, or hold the field as a Redacted.
+//   - A YAML alias in a file copies a secret into the var that uses it,
+//     which shows it if that var is not secret.
 //   - The flag package quotes invalid flag values in its errors.
 //   - Other users may see the command line, and the owner the environment.
 //     Read secrets from files: with [EnvFile], or from a YAML file that
@@ -522,43 +512,55 @@
 // An update that fails changes nothing. Init and Reload return all their
 // problems, at most 100 then a count, joined; each is an [*Error] with its
 // key, source and origin, and [Errors] lists them. Text quoted from files
-// is escaped and cut to 100 bytes, so a file cannot forge log lines. Test
-// with errors.Is for [ErrRequired], [ErrRestartOnly], [ErrUnknownKey], the
-// context errors, and [ErrReentrant]: a call that would deadlock, waiting
-// for the code that made it, returns it at once and changes nothing.
+// is escaped and cut to 100 bytes, so errors stay short and on one line. Test
+// with errors.Is for [ErrRequired], [ErrRestartOnly], [ErrUnknownKey] and
+// the context errors.
 //
-// Every update (Init, Reload, Watch, Signal, Var.Override,
-// Var.ClearOverride, Set.Update, a flag, an updater) recovers the panics of
-// the code of the program that it runs: checks, [WithEqual] and [WithClone]
-// functions, unmarshalers, marshalers formatting values for the logs,
-// observers, OnOverride functions and [MetricsHooks] functions. Each
-// becomes a [PanicError], with its stack, in an *Error:
+// Code that an update runs, such as a Set check, must not make updates or
+// call Init, Reload or [Set.Sync]. Observers and the [Set.OnOverride] and
+// [MetricsHooks] functions must not call Sync. Such a call waits until its
+// context is done.
 //
-//   - Before the values are applied, as in a check, an Equal function or an
-//     unmarshaler, it fails the update as a failed check does. A reload
-//     reports it as it reports an invalid value.
-//   - After, as in an observer, an OnOverride function or a MetricsHooks
-//     function, the values stay applied. Init returns the panic, so a bug
-//     shows at startup. After Init, the goroutine that made the call logs it
-//     at Error with its stack (the delivering goroutine, or that of Observe
-//     for the calls it makes), and the update succeeds. The other observers
-//     run, and the one that panicked keeps receiving changes. It is not an
-//     error of the sources in [Status].
-//   - A marshaler that panics while an update logs a value leaves
-//     "[marshaler panicked]" in the record (see [PanicMarshal]).
-//   - Each is reported once to MetricsHooks.Panicked. For a secret var, its
-//     value and stack are removed.
+// Midflight recovers the panics of the program's code in two places. The
+// first is its delivery goroutine, which calls observers, [Set.OnOverride]
+// functions and [MetricsHooks].Changed. Each of their panics becomes a
+// [PanicError], with its stack, in an *Error, and the values stay applied.
+// Init returns those of the calls that deliver its values, so a bug shows
+// at startup; the others are logged at Error with their stack. For a
+// secret var, the value and the stack are removed. The other observers
+// run, the one that panicked keeps receiving changes, and the panic is not
+// an error of the sources in [Status].
 //
-// Reads return no error, so their panics (of WithClone functions or
-// marshalers, in Load, In, Info or String) reach the caller. So do those of
-// the function given to [Set.Update], the handler of the logger, [WithFS]
-// and [WithLookupEnv].
+// The second is the updaters [Watch] and [Signal], so that a bug that a
+// config edit reaches fails that reload instead of ending the program. A
+// panic before the values of a reload are applied, such as in a check or
+// an unmarshaler, fails the reload: it applies nothing, and its error
+// holds the PanicError for Status and MetricsHooks.Read, without its value
+// and stack. A panic after, such as in MetricsHooks.Read, leaves the
+// outcome of the reload as it is. The updater logs each at Error with its
+// value and stack, and goes on. The value is not redacted in the log (see
+// "Secrets").
+//
+// Every other panic reaches the caller: those of checks, unmarshalers, the
+// MetricsHooks functions Read, Rejected, WatchFailed and Folded,
+// marshalers, the handler of the logger, the function given to
+// [Set.Update], [WithFS] and [WithLookupEnv], in the calls that the
+// program makes itself: Init, Reload, overrides, Update, flags and its own
+// updaters. If it comes before the values are applied, the update applies
+// nothing; Folded is called once they are applied, and they stay applied.
+// A panic in a call that Observe makes itself also removes the observer.
+// On the delivery goroutine or that of the program's own updater, such a
+// panic ends the program, as on any goroutine.
+// The log records of the changes give their values to the handler as a
+// [slog.LogValuer], so a marshaler that panics there leaves slog's text of
+// the panic in the record.
 //
 // # Status, metrics and logs
 //
 // [Set.Status] tells whether the values are up to date with the sources,
-// for health checks. [WithMetricsHooks] reports reads, changes, rejected
-// updates, recovered panics and the delivery queue to any metrics library.
+// for health checks, and how many updates wait to be delivered.
+// [WithMetricsHooks] reports reads, changes, rejected updates and folded
+// updates to any metrics library.
 //
 // A Set logs with [log/slog] to the logger of [WithLogger]: the changes at
 // Info, the problems at Warn and Error, and its work at [LevelTrace], whose

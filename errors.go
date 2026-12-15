@@ -18,9 +18,11 @@ import (
 //
 // [Set.Init] and [Set.Reload] return every problem they find, joined with
 // [errors.Join]. [Var.Override], [Var.ClearOverride] and [Set.Update]
-// return an *Error or the joined errors of the Set checks that failed. A
-// recovered panic is an *Error whose Err is a [*PanicError]. [Errors]
-// lists the problems, so that a program can log one record per problem:
+// return an *Error or the joined errors of the Set checks that failed. The
+// panic of an observer that Init returns, and that of a reload that
+// [Watch] or [Signal] recovers, is an *Error whose Err is a
+// [*PanicError]. [Errors] lists the problems, so that a program can log one
+// record per problem:
 //
 //	for e := range midflight.Errors(err) {
 //		logger.Error("invalid config", "key", e.Key, "origin", e.Origin, "err", e.Err)
@@ -42,15 +44,15 @@ type Error struct {
 	// ("config.yaml:3:9"), the file alone, the environment variable
 	// ("$MYAPP_SERVER_PORT"), the flag ("-server.port"), or the origin
 	// given to Override or ClearOverride. For a MetricsHooks function that
-	// panicked, it names the function ("MetricsHooks.Read"). It is empty
+	// panicked, it names the function ("MetricsHooks.Changed"). It is empty
 	// for Set checks, Set observers and a Required var that no source
 	// sets.
 	Origin string
 	// Err is the problem itself, without the key and the origin: a YAML
 	// error (for errors.As), the error of a check, ErrUnknownKey,
-	// ErrRestartOnly, an error that wraps ErrRequired, ErrReentrant, a
-	// *PanicError, or an error of the operating system. It never shows the
-	// value of a secret var.
+	// ErrRestartOnly, an error that wraps ErrRequired, a *PanicError, or
+	// an error of the operating system. It leaves out the value of a secret
+	// var, with the exceptions listed in "Secrets" in the package docs.
 	Err error
 
 	msg string // the message of Error, if not the default layout
@@ -113,26 +115,6 @@ func eachError(err error, yield func(*Error) bool) bool {
 	return true
 }
 
-// allErrors is Errors, but it follows the count of the problems not
-// reported with those of them that hold a panic (see errorList), so that
-// every panic is reported and logged.
-func allErrors(err error) iter.Seq[*Error] {
-	return func(yield func(*Error) bool) {
-		for e := range Errors(err) {
-			if !yield(e) {
-				return
-			}
-			if m, ok := errors.AsType[*moreErrors](e); ok {
-				for _, p := range m.panics {
-					if !eachError(p, yield) {
-						return
-					}
-				}
-			}
-		}
-	}
-}
-
 // newError returns the *Error of err, the problem of key from src at
 // origin, laid out as "midflight: ORIGIN: KEY: ERR".
 func newError(key string, src Source, origin string, err error) *Error {
@@ -173,23 +155,23 @@ func truncate(s string) string {
 }
 
 // quote returns s cut by truncate, then quoted and escaped by
-// strconv.Quote, so that it cannot forge log lines or reorder text.
+// strconv.Quote, so that an error stays short and on one line, with its
+// control and bidirectional characters escaped.
 func quote(s string) string { return strconv.Quote(truncate(s)) }
 
-// A PanicError is a panic of user code that a Set recovered while it
-// updated values: a check, a [WithEqual] or [WithClone] function, an
-// unmarshaler, a marshaler called to log a value, an observer, a
-// [Set.OnOverride] function or a [MetricsHooks] function. It is the Err
-// of an [*Error] that names the key and the origin of the value the code
-// was given, if any. Test for it with [errors.As].
+// A PanicError is a panic of the program's code that a Set recovered on
+// its delivery goroutine, in an observer, a [Set.OnOverride] function or
+// [MetricsHooks].Changed, or in a reload by [Watch] or [Signal]. It is the
+// Err of an [*Error] that names the key and the origin of the value the
+// code was given, if known. Test for it with [errors.As].
 //
-// A panic before the values of an update are applied, as in a check or
-// an unmarshaler, fails the update, which changes nothing. A panic after,
-// as in an observer, keeps them: [Set.Init] returns it for the calls that
-// deliver its values, and otherwise it is logged at Error with its stack.
-// Every recovered panic is reported once to [MetricsHooks.Panicked]. For
-// a secret var, or a Set check that read one, the panic value is replaced
-// and the stack left out. See "Errors and panics" in the package docs.
+// On the delivery goroutine, the values stay applied. [Set.Init] returns
+// the PanicErrors of the calls that deliver its values; the others are
+// logged at Error with their stack. For a secret var, the panic value is
+// replaced and the stack left out. A reload by Watch or Signal that
+// panics fails: the updater logs its PanicError at Error, value and stack
+// included, and [Set.Status] and MetricsHooks.Read get it without them.
+// See "Errors and panics" in the package docs.
 type PanicError struct {
 	// Value is the value given to panic.
 	Value any
@@ -197,7 +179,7 @@ type PanicError struct {
 	// runtime/debug.Stack.
 	Stack []byte
 
-	kind PanicKind
+	kind panicKind // what panicked, for the log record (see Set.logPanic)
 }
 
 // Error returns "panic: " and the value of the panic, cut to about 100
@@ -211,9 +193,23 @@ func (e *PanicError) Unwrap() error {
 	return err
 }
 
+// A panicKind is the kind of the program's code whose panic a Set
+// recovered (see PanicError).
+type panicKind uint8
+
+const (
+	panicObserver   panicKind = iota // an observer
+	panicHook                        // MetricsHooks.Changed
+	panicOnOverride                  // a function of Set.OnOverride
+	panicUpdater                     // a reload or a poll of Watch or Signal (see Set.reloadAs)
+)
+
 // catch calls fn and returns its panic, if any, as a *PanicError of the
-// given kind.
-func catch(kind PanicKind, fn func()) (p *PanicError) {
+// given kind. Only the calls of the delivery goroutine to the program's
+// code, and the reloads and polls of Watch and Signal, go through it (see
+// "Errors and panics" in the package docs); every other panic reaches the
+// caller.
+func catch(kind panicKind, fn func()) (p *PanicError) {
 	defer func() {
 		if r := recover(); r != nil {
 			p = &PanicError{Value: r, Stack: debug.Stack(), kind: kind}
@@ -230,6 +226,14 @@ func (b *base) redactPanic(p *PanicError) *PanicError {
 		return p
 	}
 	return &PanicError{Value: fmt.Sprintf("(redacted, as %s is secret)", b.key), kind: p.kind}
+}
+
+// hidden returns e without its value and stack, for Status and
+// MetricsHooks.Read, which a program may show outside its logs: the reload
+// that panicked cannot tell which var the code was given (see
+// Set.reloadAs).
+func (e *PanicError) hidden() *PanicError {
+	return &PanicError{Value: "(value and stack logged by the updater)", kind: e.kind}
 }
 
 // panicOf returns the *PanicError of err, if it has one.

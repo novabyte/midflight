@@ -20,7 +20,8 @@ import (
 //
 // UnknownEnv, UnknownKeys and DeprecatedKeys are warnings, also logged at
 // Warn (see "Status, metrics and logs" in the package docs). They show
-// names and keys, never values, and do not change [Status.OK].
+// names and keys, never values, and do not change [Status.OK]. Nor does
+// Pending, the number of updates waiting to be delivered.
 type Status struct {
 	// Loaded reports whether the sources have been read successfully: by
 	// Init, or by a reload after a failed Init.
@@ -34,8 +35,9 @@ type Status struct {
 	FailingSince time.Time
 	// Err tells why reading the sources fails: the error of the last Init
 	// or Reload, or a file that Watch cannot find or read. It is nil once
-	// they succeed again. It never shows the value of a secret var, but may
-	// name files and keys: log it rather than serving it.
+	// they succeed again. It leaves out the values of secret vars (see
+	// "Secrets" in the package docs), but may name files and keys: log it
+	// rather than serving it.
 	Err error
 	// RestartRequired lists, in key order, the restart-only vars whose
 	// sources now give another value than the running one.
@@ -67,6 +69,15 @@ type Status struct {
 	// environment and the flags come from the first successful read, as
 	// these are read once.
 	DeprecatedKeys []string
+	// Pending is the number of updates applied and not yet delivered
+	// (see "Observing changes" in the package docs), those being
+	// delivered included: 0 once every update is delivered. It suits a
+	// gauge read when the metrics are collected. A number that stays high
+	// means that observers, Set.OnOverride functions, the logger or
+	// MetricsHooks.Changed are too slow for the rate of updates. Folded
+	// updates count one each, so the number may grow past 1024 while the
+	// memory they hold does not.
+	Pending int
 }
 
 // OK reports whether the sources have been read successfully and do not
@@ -101,15 +112,19 @@ type sourceStatus struct {
 	watchSince time.Time
 }
 
-// Status returns the status of the sources of s. Only reads of the sources
-// change it: overrides, flags, the checks of other updates and the panics
-// of observers do not.
+// Status returns the status of the sources of s, and the number of updates
+// not yet delivered. Only reads of the sources change the status of the
+// sources: overrides, flags, the checks of other updates and the panics of
+// observers do not.
 func (s *Set) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.status
 	status := Status{Loaded: st.loaded, LastRead: st.lastRead, UnknownEnv: slices.Clone(st.unknownEnv),
 		UnknownKeys: slices.Clone(st.unknownKeys), DeprecatedKeys: slices.Clone(st.deprecated)}
+	s.queueMu.Lock() // a leaf, so it may be taken inside mu
+	status.Pending = int(s.enqueued - s.delivered)
+	s.queueMu.Unlock()
 	for _, e := range s.entries {
 		if e.head(e.state()).pending {
 			status.RestartRequired = append(status.RestartRequired, e.common().key)

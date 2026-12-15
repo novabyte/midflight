@@ -413,52 +413,10 @@ func appendItems[T any](v, more T) T {
 	return out
 }
 
-// valueFuncs holds the functions of WithClone and WithEqual of a Set, by
-// the type of the values they take, and the copyFuncs made with them (see
-// copyFuncOf). New sets the functions, which never change afterwards. The
-// caches are safe for concurrent use. A nil *valueFuncs stands for
-// noFuncs, which the Sets without such functions share, so that the
-// copyFunc of a type is made once for all of them.
-type valueFuncs struct {
-	clones     map[reflect.Type]cloneFn
-	equals     map[reflect.Type]equalFn
-	copyFuncs  sync.Map // reflect.Type -> copyFunc: nil for a type that needs no copy
-	equalReach sync.Map // reflect.Type -> bool (see reachesEqual)
-}
-
-// noFuncs is the valueFuncs of the Sets given no WithClone or WithEqual.
-var noFuncs valueFuncs
-
-// orNone returns r, or noFuncs if r is nil.
-func (r *valueFuncs) orNone() *valueFuncs {
-	if r == nil {
-		return &noFuncs
-	}
-	return r
-}
-
-// A cloneFn is a function given with WithClone[T].
-type cloneFn struct {
-	fn   any      // the func(T) T given
-	call copyFunc // calls fn on a value of type T (see registeredCopyFunc)
-}
-
-// An equalFn is a function given with WithEqual[T].
-type equalFn struct {
-	fn      any                           // the func(a, b T) bool given
-	call    func(a, b reflect.Value) bool // calls fn on two values of type T, neither nil
-	nilable bool                          // T may be nil (see canBeNil)
-}
-
-// compare reports whether a and b, values of the type of e, are equal. If
-// either is nil, they are equal only if both are. Otherwise the function
-// of e decides.
-func (e equalFn) compare(a, b reflect.Value) bool {
-	if e.nilable && (a.IsNil() || b.IsNil()) {
-		return a.IsNil() && b.IsNil()
-	}
-	return e.call(a, b)
-}
+// copyFuncs caches the copyFunc of each type, made by copyFuncOf: nil for
+// a type that needs no copy. Values of a type are always copied the same
+// way, so every Set shares it.
+var copyFuncs sync.Map // reflect.Type -> copyFunc
 
 // canBeNil reports whether values of type t may be nil: pointers, slices,
 // maps, channels, functions and interfaces.
@@ -470,22 +428,28 @@ func canBeNil(t reflect.Type) bool {
 	return false
 }
 
+// copiedField reports whether the copy of a struct copies its field f
+// (see copyFunc): f is exported and its yaml tag is not "-". The copy of
+// a struct starts from the whole struct, so it shares the values of the
+// other fields, such as a *tls.Config set by the program.
+func copiedField(f reflect.StructField) bool {
+	name, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+	return f.IsExported() && name != "-"
+}
+
 // cloneFunc returns a function that copies a value of type T for a
-// reader, or nil if T needs no copy (see needsCopy). Values of types given
-// to WithClone (in r) are copied with their function, wherever they are;
-// others through their exported structure, unexported fields being copied
-// as they are. No method is called, and a nil value is its own copy. Flat
-// slices and maps, structs and pointers to structs go through
-// fastCloneFunc, which allocates only the copies of their lists; other
-// types through the copyFunc of T.
-func cloneFunc[T any](r *valueFuncs) func(T) T {
-	r = r.orNone()
+// reader, or nil if T needs no copy (see copyFuncOf). The copy follows the
+// exported structure of the value (see copiedField) and calls no method;
+// a nil value is its own copy. Flat slices and maps, structs and pointers
+// to structs go through fastCloneFunc, which allocates only the copies of
+// their lists; other types through the copyFunc of T.
+func cloneFunc[T any]() func(T) T {
 	t := reflect.TypeFor[T]()
-	cp := r.copyFuncOf(t)
+	cp := copyFuncOf(t)
 	if cp == nil {
 		return nil
 	}
-	if fn := fastCloneFunc[T](r, t); fn != nil {
+	if fn := fastCloneFunc[T](t); fn != nil {
 		return fn
 	}
 	pointers := hasPointers(t, map[reflect.Type]bool{})
@@ -505,9 +469,8 @@ func cloneFunc[T any](r *valueFuncs) func(T) T {
 // Var.typ): it copies the typ that a value holds as cloneFunc would. It
 // returns nil if typ needs no copy, so that Var.Load returns its values
 // without copying or allocating.
-func typedClone(r *valueFuncs, typ reflect.Type) func(any) any {
-	r = r.orNone()
-	cp := r.copyFuncOf(typ)
+func typedClone(typ reflect.Type) func(any) any {
+	cp := copyFuncOf(typ)
 	if cp == nil {
 		return nil
 	}
@@ -526,29 +489,17 @@ func typedClone(r *valueFuncs, typ reflect.Type) func(any) any {
 }
 
 // fastCloneFunc returns the function of cloneFunc for T, of type t, or
-// nil: the function of WithClone for T, flatClone for a flat slice or map,
-// or a quick copy (see quickCopyOf). The closures of a quick copy only
-// call the code of quickCopy, which does not depend on T, so that each
-// type of var adds little to the size of programs.
-func fastCloneFunc[T any](r *valueFuncs, t reflect.Type) func(T) T {
-	if c, ok := r.clones[t]; ok {
-		fn := c.fn.(func(T) T)
-		if !canBeNil(t) {
-			return fn
-		}
-		return func(v T) T {
-			if reflect.ValueOf(&v).Elem().IsNil() {
-				return v
-			}
-			return fn(v)
-		}
-	}
-	if r.isFlat(t) {
+// nil: flatClone for a flat slice or map, or a quick copy (see
+// quickCopyOf). The closures of a quick copy only call the code of
+// quickCopy, which does not depend on T, so that each type of var adds
+// little to the size of programs.
+func fastCloneFunc[T any](t reflect.Type) func(T) T {
+	if isFlat(t) {
 		if fn := flatClone[T](t); fn != nil {
 			return fn
 		}
 	}
-	q := r.quickCopyOf(t)
+	q := quickCopyOf(t)
 	if q == nil {
 		return nil
 	}
@@ -666,29 +617,28 @@ const (
 
 // quickCopyOf returns the quickCopy of type t, or nil. t must be a flat
 // slice or map, a struct or a pointer to a struct. Neither t nor that
-// struct may be given to WithClone, have a Clone method (see cloneHazard)
-// or be a Redacted, whose value is not in its exported fields.
-func (r *valueFuncs) quickCopyOf(t reflect.Type) *quickCopy {
-	if _, ok := r.clones[t]; ok || redactedElem(t) != nil || cloneHazard(t) {
+// struct may be a Redacted, whose value is not in its exported fields.
+func quickCopyOf(t reflect.Type) *quickCopy {
+	if redactedElem(t) != nil {
 		return nil
 	}
 	switch t.Kind() {
 	case reflect.Slice:
-		if r.isFlat(t) {
+		if isFlat(t) {
 			return &quickCopy{kind: quickSlice}
 		}
 	case reflect.Map:
-		if r.isFlat(t) {
+		if isFlat(t) {
 			return &quickCopy{kind: quickMap, mapCopy: flatMapCopy(t)}
 		}
 	case reflect.Struct:
-		return &quickCopy{kind: quickStruct, fields: r.copiedFields(t), pointers: hasPointers(t, map[reflect.Type]bool{})}
+		return &quickCopy{kind: quickStruct, fields: copiedFields(t), pointers: hasPointers(t, map[reflect.Type]bool{})}
 	case reflect.Pointer:
 		e := t.Elem()
-		if _, ok := r.clones[e]; ok || e.Kind() != reflect.Struct || redactedElem(e) != nil || cloneHazard(e) {
+		if e.Kind() != reflect.Struct || redactedElem(e) != nil {
 			return nil
 		}
-		return &quickCopy{kind: quickPointer, elem: e, fields: r.copiedFields(e), pointers: hasPointers(e, map[reflect.Type]bool{})}
+		return &quickCopy{kind: quickPointer, elem: e, fields: copiedFields(e), pointers: hasPointers(e, map[reflect.Type]bool{})}
 	}
 	return nil
 }
@@ -730,16 +680,13 @@ func (q *quickCopy) copy(v reflect.Value) reflect.Value {
 	return p
 }
 
-// isFlat reports whether t is a flat slice or map: not given to
-// WithClone, with elements that need no copy (see needsCopy), so that its
-// copy is a new slice or map of the same elements. A Clone method of t is
-// ignored: a slice or map type has no unexported fields, so cloneHazard
-// does not report it.
-func (r *valueFuncs) isFlat(t reflect.Type) bool {
+// isFlat reports whether t is a flat slice or map: one whose elements need
+// no copy (see copyFuncOf), so that its copy is a new slice or map of the
+// same elements.
+func isFlat(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Slice, reflect.Map:
-		_, registered := r.clones[t]
-		return !registered && r.copyFuncOf(t.Elem()) == nil
+		return copyFuncOf(t.Elem()) == nil
 	}
 	return false
 }
@@ -809,10 +756,10 @@ func copyFlatMap(v reflect.Value, _ map[uintptr]reflect.Value) reflect.Value {
 	return c
 }
 
-// A fieldCopy is an exported field of a struct type whose values need a
-// copy (see needsCopy). A flat slice (see isFlat) is copied in place by
-// copySlice, any other field by fn. A nilable field that is nil is
-// skipped: its copy is nil, made without calling a function of WithClone.
+// A fieldCopy is a field of a struct type that its copies copy (see
+// copiedField) and whose values need a copy (see copyFuncOf). A flat
+// slice (see isFlat) is copied in place by copySlice, any other field by
+// fn. A nilable field that is nil is skipped: it is its own copy.
 type fieldCopy struct {
 	index   int
 	flat    bool
@@ -822,16 +769,16 @@ type fieldCopy struct {
 
 // copiedFields returns the fields of the struct type t whose values need
 // a copy.
-func (r *valueFuncs) copiedFields(t reflect.Type) []fieldCopy {
+func copiedFields(t reflect.Type) []fieldCopy {
 	var fields []fieldCopy
 	for i := range t.NumField() {
 		f := t.Field(i)
-		if !f.IsExported() {
+		if !copiedField(f) {
 			continue
 		}
-		if fn := r.copyFuncOf(f.Type); fn != nil {
+		if fn := copyFuncOf(f.Type); fn != nil {
 			if canBeNil(f.Type) {
-				flat := f.Type.Kind() == reflect.Slice && r.isFlat(f.Type)
+				flat := f.Type.Kind() == reflect.Slice && isFlat(f.Type)
 				fields = append(fields, fieldCopy{index: i, flat: flat, nilable: true, fn: fn})
 			} else {
 				fields = append(fields, fieldCopy{index: i, fn: fn})
@@ -882,11 +829,6 @@ func copyFields(c reflect.Value, fields []fieldCopy, seen map[uintptr]reflect.Va
 	}
 }
 
-// needsCopy reports whether values of type t must be copied for a reader:
-// if t is given to WithClone, or holds a slice, map, pointer or interface,
-// directly, in its arrays or in the exported fields of its structs.
-func (r *valueFuncs) needsCopy(t reflect.Type) bool { return r.copyFuncOf(t) != nil }
-
 // hasPointers reports whether a copy of a value of type t may meet a
 // pointer or an interface, so that it needs a map of the pointers copied
 // (see copyFunc). For a Redacted, it looks at the value held. visited
@@ -908,7 +850,7 @@ func hasPointers(t reflect.Type, visited map[reflect.Type]bool) bool {
 		return hasPointers(t.Key(), visited) || hasPointers(t.Elem(), visited)
 	case reflect.Struct:
 		for i := range t.NumField() {
-			if f := t.Field(i); f.IsExported() && hasPointers(f.Type, visited) {
+			if f := t.Field(i); copiedField(f) && hasPointers(f.Type, visited) {
 				return true
 			}
 		}
@@ -924,16 +866,17 @@ func hasPointers(t reflect.Type, visited map[reflect.Type]bool) bool {
 // hasPointers).
 type copyFunc func(v reflect.Value, seen map[uintptr]reflect.Value) reflect.Value
 
-// copyFuncOf returns the copyFunc of type t made with the functions of r,
-// or nil if values of type t need no copy. r.copyFuncs caches it, as the
-// copy of an interface value calls copyFuncOf with the dynamic type of
-// each value.
-func (r *valueFuncs) copyFuncOf(t reflect.Type) copyFunc {
-	if fn, ok := r.copyFuncs.Load(t); ok {
+// copyFuncOf returns the copyFunc of type t, or nil if values of type t
+// need no copy: if t holds no slice, map, pointer or interface, directly,
+// in its arrays or in the fields of its structs that copies copy (see
+// copiedField). copyFuncs caches it, as the copy of an interface value
+// calls copyFuncOf with the dynamic type of each value.
+func copyFuncOf(t reflect.Type) copyFunc {
+	if fn, ok := copyFuncs.Load(t); ok {
 		return fn.(copyFunc)
 	}
-	fn := r.makeCopyFunc(t, map[reflect.Type]*copyEntry{})
-	r.copyFuncs.Store(t, fn)
+	fn := makeCopyFunc(t, map[reflect.Type]*copyEntry{})
+	copyFuncs.Store(t, fn)
 	return fn
 }
 
@@ -947,7 +890,7 @@ type copyEntry struct {
 // makeCopyFunc returns the copyFunc of type t, or nil if values of type t
 // need no copy. building holds the types whose copyFunc is being made, or
 // has been, by the same call of copyFuncOf.
-func (r *valueFuncs) makeCopyFunc(t reflect.Type, building map[reflect.Type]*copyEntry) copyFunc {
+func makeCopyFunc(t reflect.Type, building map[reflect.Type]*copyEntry) copyFunc {
 	if e, ok := building[t]; ok {
 		if e.done {
 			return e.fn
@@ -958,32 +901,19 @@ func (r *valueFuncs) makeCopyFunc(t reflect.Type, building map[reflect.Type]*cop
 	}
 	e := new(copyEntry)
 	building[t] = e
-	e.fn = r.makeCopyFuncOf(t, building)
+	e.fn = makeCopyFuncOf(t, building)
 	e.done = true
 	return e.fn
 }
 
-// makeCopyFuncOf makes the copyFunc of t for makeCopyFunc. A type given
-// to WithClone is copied with its function. The copy of a type with a
-// Clone method and unexported fields panics (see cloneHazard). A Redacted
-// is copied with the copyFunc of its value if that value needs a copy;
-// otherwise its copies may share it, as it never changes.
-func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*copyEntry) copyFunc {
-	if c, ok := r.clones[t]; ok {
-		return registeredCopyFunc(t, c.call)
-	}
-	if cloneHazard(t) {
-		// Only the dynamic type of an interface value gets here: Define
-		// and Bind refuse the others (see Set.checkClone).
-		return func(v reflect.Value, _ map[uintptr]reflect.Value) reflect.Value {
-			if canBeNil(t) && v.IsNil() {
-				return v
-			}
-			panic("midflight: " + cloneAdvice(t))
-		}
-	}
+// makeCopyFuncOf makes the copyFunc of t for makeCopyFunc. A struct is
+// copied whole, then the fields that copies copy (see copiedField) are
+// replaced with their copies. A Redacted is copied with the copyFunc of
+// its value if that value needs a copy; otherwise its copies may share
+// it, as it never changes.
+func makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*copyEntry) copyFunc {
 	if e := redactedElem(t); e != nil {
-		elem := r.makeCopyFunc(e, building)
+		elem := makeCopyFunc(e, building)
 		if elem == nil {
 			return nil
 		}
@@ -996,11 +926,10 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 	case reflect.Pointer:
 		var elem copyFunc
 		var fields []fieldFunc // of a struct copied in place
-		_, registered := r.clones[t.Elem()]
-		if t.Elem().Kind() == reflect.Struct && !registered && !cloneHazard(t.Elem()) && redactedElem(t.Elem()) == nil {
-			fields = r.structFuncs(t.Elem(), building)
+		if t.Elem().Kind() == reflect.Struct && redactedElem(t.Elem()) == nil {
+			fields = structFuncs(t.Elem(), building)
 		} else {
-			elem = r.makeCopyFunc(t.Elem(), building)
+			elem = makeCopyFunc(t.Elem(), building)
 		}
 		return func(v reflect.Value, seen map[uintptr]reflect.Value) reflect.Value {
 			if v.IsNil() {
@@ -1020,7 +949,7 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 			return c
 		}
 	case reflect.Struct:
-		fields := r.structFuncs(t, building)
+		fields := structFuncs(t, building)
 		if fields == nil {
 			return nil
 		}
@@ -1031,7 +960,7 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 			return c
 		}
 	case reflect.Slice:
-		elem := r.makeCopyFunc(t.Elem(), building)
+		elem := makeCopyFunc(t.Elem(), building)
 		return func(v reflect.Value, seen map[uintptr]reflect.Value) reflect.Value {
 			if v.IsNil() {
 				return v
@@ -1047,7 +976,7 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 			return c
 		}
 	case reflect.Array:
-		elem := r.makeCopyFunc(t.Elem(), building)
+		elem := makeCopyFunc(t.Elem(), building)
 		if elem == nil || t.Len() == 0 {
 			return nil
 		}
@@ -1059,7 +988,7 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 			return c
 		}
 	case reflect.Map:
-		elem := r.makeCopyFunc(t.Elem(), building)
+		elem := makeCopyFunc(t.Elem(), building)
 		if elem == nil {
 			return flatMapCopy(t)
 		}
@@ -1078,7 +1007,7 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 			if v.IsNil() {
 				return v
 			}
-			elem := r.copyFuncOf(v.Elem().Type())
+			elem := copyFuncOf(v.Elem().Type())
 			if elem == nil {
 				return v
 			}
@@ -1090,8 +1019,8 @@ func (r *valueFuncs) makeCopyFuncOf(t reflect.Type, building map[reflect.Type]*c
 	return nil
 }
 
-// A fieldFunc is an exported field of a struct type whose values need a
-// copy, with its copyFunc.
+// A fieldFunc is a field of a struct type that its copies copy (see
+// copiedField) and whose values need a copy, with its copyFunc.
 type fieldFunc struct {
 	index int
 	fn    copyFunc
@@ -1099,11 +1028,11 @@ type fieldFunc struct {
 
 // structFuncs returns the fields of the struct type t whose values need
 // a copy, for makeCopyFunc.
-func (r *valueFuncs) structFuncs(t reflect.Type, building map[reflect.Type]*copyEntry) []fieldFunc {
+func structFuncs(t reflect.Type, building map[reflect.Type]*copyEntry) []fieldFunc {
 	var fields []fieldFunc
 	for i := range t.NumField() {
-		if f := t.Field(i); f.IsExported() {
-			if fn := r.makeCopyFunc(f.Type, building); fn != nil {
+		if f := t.Field(i); copiedField(f) {
+			if fn := makeCopyFunc(f.Type, building); fn != nil {
 				fields = append(fields, fieldFunc{i, fn})
 			}
 		}
@@ -1116,119 +1045,6 @@ func (r *valueFuncs) structFuncs(t reflect.Type, building map[reflect.Type]*copy
 func copyStructFields(c, v reflect.Value, fields []fieldFunc, seen map[uintptr]reflect.Value) {
 	for _, f := range fields {
 		c.Field(f.index).Set(f.fn(v.Field(f.index), seen))
-	}
-}
-
-// registeredCopyFunc returns the copyFunc of t that calls call, the
-// function given to WithClone for t. A nil value is its own copy, and a
-// pointer met twice is copied once, as other pointers are.
-func registeredCopyFunc(t reflect.Type, call copyFunc) copyFunc {
-	switch {
-	case t.Kind() == reflect.Pointer:
-		return func(v reflect.Value, seen map[uintptr]reflect.Value) reflect.Value {
-			if v.IsNil() {
-				return v
-			}
-			if c, ok := seen[v.Pointer()]; ok {
-				return c
-			}
-			c := call(v, nil)
-			seen[v.Pointer()] = c
-			return c
-		}
-	case canBeNil(t):
-		return func(v reflect.Value, _ map[uintptr]reflect.Value) reflect.Value {
-			if v.IsNil() {
-				return v
-			}
-			return call(v, nil)
-		}
-	}
-	return call
-}
-
-// cloneHazard reports whether t has a method Clone() t in its method set,
-// as *tls.Config does, and unexported fields (its own or, for a pointer,
-// those of the struct it points to). Such a type copies its unexported
-// state with Clone, which the package never calls by itself: any other
-// copy would share that state or duplicate its locks. Define and Bind
-// refuse it unless it is given to WithClone (see Set.checkClone).
-//
-// The method is looked up by a constant name only: TestMethodLookups
-// fails on any other MethodByName or Method(i) call, which would make the
-// linker keep every exported method.
-func cloneHazard(t reflect.Type) bool {
-	if t.Kind() == reflect.Interface {
-		return false
-	}
-	m, ok := t.MethodByName("Clone")
-	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != t {
-		return false
-	}
-	s := t
-	if s.Kind() == reflect.Pointer {
-		s = s.Elem()
-	}
-	if s.Kind() != reflect.Struct {
-		return false
-	}
-	for i := range s.NumField() {
-		if !s.Field(i).IsExported() {
-			return true
-		}
-	}
-	return false
-}
-
-// cloneAdvice returns the panic message for t, a type that cloneHazard
-// reports and that is not given to WithClone, with the code to write.
-func cloneAdvice(t reflect.Type) string {
-	return fmt.Sprintf("%v has a Clone method and unexported fields; register it with "+
-		"midflight.WithClone(func(c %[1]v) %[1]v { return c.Clone() }) in New", t)
-}
-
-// unclonable returns a type that cloneHazard reports and that is not
-// given to WithClone, found where a copy of a value of type t reaches, or
-// nil. It does not look inside types given to WithClone, nor at the
-// dynamic types of interfaces, which the copy checks (see
-// makeCopyFuncOf). visited holds the types seen.
-func (r *valueFuncs) unclonable(t reflect.Type, visited map[reflect.Type]bool) reflect.Type {
-	if visited[t] {
-		return nil
-	}
-	visited[t] = true
-	if _, ok := r.clones[t]; ok {
-		return nil
-	}
-	if cloneHazard(t) {
-		return t
-	}
-	if e := redactedElem(t); e != nil {
-		return r.unclonable(e, visited)
-	}
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		return r.unclonable(t.Elem(), visited)
-	case reflect.Struct:
-		for i := range t.NumField() {
-			if f := t.Field(i); f.IsExported() {
-				if h := r.unclonable(f.Type, visited); h != nil {
-					return h
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// checkClone panics, naming call, such as `Define("tls")`, and showing
-// the code to write, if a var of type t holds a type with a Clone method
-// and unexported fields not given to WithClone (see
-// valueFuncs.unclonable). It changes nothing, so Define and Bind call it
-// before they change anything.
-func (s *Set) checkClone(call string, t reflect.Type) {
-	if h := s.funcs.orNone().unclonable(t, map[reflect.Type]bool{}); h != nil {
-		panic("midflight: " + call + ": " + cloneAdvice(h))
 	}
 }
 

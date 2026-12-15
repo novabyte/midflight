@@ -61,8 +61,10 @@ func AllowInvalidUTF8(v bool) Options {
 //     as in "billion laughs" attacks (it matches [ErrAliasLimit]).
 //
 // The budget relative to the input grows with the input read, so a large
-// input (comments included) allows a large expansion. [WithAliasLimit] also caps the
-// expansion of each document at a fixed number of bytes.
+// input (comments included) allows a large expansion. Whatever the input,
+// the aliases of a document replay at most 1<<20 (1,048,576) tokens,
+// however short, and [WithAliasLimit] can also cap the bytes they produce
+// in each document. Exceeding either also matches [ErrAliasLimit].
 //
 // This only affects decoding.
 func ExpandAliases(v bool) Options {
@@ -146,8 +148,9 @@ func WithDepthLimit(n int) Options {
 // expansion (see [ExpandAliases]) produces in each document. It bounds the
 // time and memory that aliases may cost whatever the size of the input.
 // The count starts afresh with every document. A limit of zero or less
-// means no limit, which is the default. The budget relative to the size of
-// the input of ExpandAliases applies too.
+// means no limit, which is the default. The limits of ExpandAliases apply
+// too: the budget relative to the size of the input, and the cap of 1<<20
+// tokens replayed in each document.
 //
 // Every token replayed for an alias counts the length of its content plus
 // one byte. It counts again when replayed within an anchored collection,

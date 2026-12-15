@@ -152,7 +152,7 @@ func TestRedactedValue(t *testing.T) {
 	if !equal(Redact(t1), Redact(t1.In(time.FixedZone("X", 3600)))) { // with the Equal method of time.Time
 		t.Error("equal does not use the Equal method of the value held")
 	}
-	if !noFuncs.equalValues(reflect.TypeFor[Redacted[float64]](), Redact(math.NaN()), Redact(math.NaN())) {
+	if !equalValues(Redact(math.NaN()), Redact(math.NaN())) {
 		t.Error("equalValues does not compare the values held")
 	}
 	// A struct that embeds a Redacted is not itself a Redacted.
@@ -443,7 +443,7 @@ func TestRedactedCopy(t *testing.T) {
 	}
 	h := s.Define("h", holder{Keys: Redact([]string{"x"}), M: Redact(map[string]int{"a": 1})}, "", Dynamic())
 	token := s.Define("token", Redact("s3cret"), "")
-	if token.clone != nil || cloneFunc[holder](nil) == nil || cloneFunc[[]Redacted[string]](nil) == nil || noFuncs.copyFuncOf(reflect.TypeFor[[]Redacted[string]]().Elem()) != nil {
+	if token.clone != nil || cloneFunc[holder]() == nil || cloneFunc[[]Redacted[string]]() == nil || copyFuncOf(reflect.TypeFor[[]Redacted[string]]().Elem()) != nil {
 		t.Error("cloneFunc")
 	}
 	if err := s.Init(t.Context()); err != nil {
@@ -474,7 +474,7 @@ func TestRedactedCopy(t *testing.T) {
 	if hv := h.Load(); hv.Keys.Reveal()[0] != "x" || hv.M.Reveal()["a"] != 1 {
 		t.Errorf("h = %v %v", hv.Keys.Reveal(), hv.M.Reveal())
 	}
-	ptrToRedacted := cloneFunc[*Redacted[[]string]](nil)
+	ptrToRedacted := cloneFunc[*Redacted[[]string]]()
 	r := Redact([]string{"y"})
 	if c := ptrToRedacted(&r); c == &r || &c.Reveal()[0] == &r.Reveal()[0] {
 		t.Error("a pointer to a Redacted is copied shallowly")
@@ -498,18 +498,8 @@ func TestRedactedChecks(t *testing.T) {
 	})
 	token := s.Define("token", Redact("s3cret"), "", notEmpty, Dynamic())
 	opt := s.Define("opt", Redacted[string]{}, "", OrZero(notEmpty), Dynamic())
-	panicky := s.Define("panicky", Redacted[string]{}, "", Check(func(v Redacted[string]) error {
-		if v.Reveal() != "" {
-			panic(v.Reveal())
-		}
-		return nil
-	}), Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-	err := panicky.Override(t.Context(), Redact("s3cret-panic"), "admin")
-	if p, ok := errors.AsType[*PanicError](err); !ok || p.Value != "(redacted, as panicky is secret)" || strings.Contains(err.Error(), "s3cret") {
-		t.Errorf("error %v", err)
 	}
 	for _, err := range []error{token.Override(t.Context(), Redact("s3cret-bad"), ""), patch(s, "token", "s3cret-bad", ""), opt.Override(t.Context(), Redact("s3cret-bad"), "")} {
 		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "(redacted)") {

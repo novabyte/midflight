@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +157,20 @@ func wantPanic(t *testing.T, err error, value any, key, origin string) *PanicErr
 		t.Errorf("Errors(%v) has no panic", err)
 	}
 	return p
+}
+
+// wantHiddenPanic checks that err, the error of a reload that an updater
+// recovered as given to Status or MetricsHooks.Read, holds a *PanicError
+// without its value and stack, and does not show value.
+func wantHiddenPanic(t *testing.T, err error, value string) {
+	t.Helper()
+	p, ok := errors.AsType[*PanicError](err)
+	if !ok {
+		t.Fatalf("error %v holds no PanicError", err)
+	}
+	if p.Value != "(value and stack logged by the updater)" || p.Stack != nil || strings.Contains(err.Error(), value) {
+		t.Errorf("panic value %v, error %q, stack:\n%s", p.Value, err, p.Stack)
+	}
 }
 
 // infoOf returns the Info of key from s.All, or the zero Info.
@@ -408,19 +421,6 @@ type poolCfg struct {
 	Tags map[string]int
 }
 
-// fragile has a Clone method, given to WithClone, that panics for N = 13.
-type fragile struct {
-	N     int
-	items []int
-}
-
-func (f fragile) Clone() fragile {
-	if f.N == 13 {
-		panic("clone bug")
-	}
-	return fragile{N: f.N, items: slices.Clone(f.items)}
-}
-
 // checkBug is a check that panics on 13.
 func checkBug(v int) error {
 	if v == 13 {
@@ -454,19 +454,4 @@ func reentryWithin(t *testing.T, what string, fn func()) {
 	case <-time.After(reentryTimeout):
 		t.Fatalf("%s did not return within %v: deadlock", what, reentryTimeout)
 	}
-}
-
-// reentryEqual is a value whose Equal method, given to WithEqual, calls hook
-// if it is not nil. Tests use it to make a call from an Equal function,
-// which an update runs.
-type reentryEqual struct {
-	N    int
-	hook func()
-}
-
-func (a reentryEqual) Equal(b reentryEqual) bool {
-	if a.hook != nil {
-		a.hook()
-	}
-	return a.N == b.N
 }

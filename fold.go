@@ -9,12 +9,13 @@ import (
 )
 
 // A fold is the notification of several updates merged into one.
-// Set.enqueue makes one once maxQueue notifications wait, so that the queue
-// stays bounded while delivery is slow or stuck. It keeps one change of
-// state and one override operation per var, the latest (see foldedVar),
-// however many updates it folds, and delivers them in update order (see
-// unfold). Each add takes constant time per change and operation.
-// Set.queueMu guards a fold until drain takes it; drain then owns it.
+// Set.enqueue makes one once maxQueue notifications, or maxQueueChanges
+// changes and operations, wait, so that the queue stays bounded while
+// delivery is slow or stuck. It keeps one change of state and one override
+// operation per var, the latest (see foldedVar), however many updates it
+// folds, and delivers them in update order (see unfold). Each add takes
+// constant time per change and operation. Set.queueMu guards a fold until
+// drain takes it; drain then owns it.
 type fold struct {
 	updates int         // updates folded
 	vars    []foldedVar // in the order of their first change or operation

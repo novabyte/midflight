@@ -38,8 +38,8 @@ import (
 // no lock of s held, so it may read vars. A var given twice gets the last
 // change. If fn returns an error, Update applies nothing and returns that
 // error unchanged. If fn panics, Update applies nothing and the panic
-// propagates, as fn is not code that the update runs. If fn records no
-// change, Update does nothing and returns nil.
+// propagates. If fn records no change, Update does nothing and returns
+// nil.
 //
 // Each change follows the rules of Var.Override, [Var.ClearOverride] or
 // Tx.Patch. Update checks the changes while it holds the lock of the
@@ -60,17 +60,19 @@ import (
 //   - a [Required] var would have no source but its default;
 //   - a value fails a check of its var, or a text cannot be read;
 //   - the values fail a Set check;
-//   - a check, a [WithEqual] or [WithClone] function or an unmarshaling
-//     method panics (see [PanicError]);
-//   - ctx is done before the lock is taken (the error wraps ctx.Err());
-//   - it is called by code that an update runs (see [ErrReentrant]). As
-//     Update runs the var checks while it holds the lock, this includes a
-//     var check that makes an update, unlike a check of the value given
-//     to Var.Override, which runs before the lock is taken.
+//   - ctx is done before the lock is taken (the error wraps ctx.Err()).
+//
+// Called by code that an update runs, Update waits until ctx is done (see
+// "Errors and panics" in the package docs). As Update runs the var checks
+// of its changes while it holds the lock, this includes a var check that
+// makes an update, unlike a check of the value given to Var.Override,
+// which runs before the lock is taken.
 //
 // The error is the [*Error] of a value, with its key, SourceOverride and
 // origin, or the joined errors of the Set checks that failed.
-// [MetricsHooks.Rejected] reports a refused update once.
+// [MetricsHooks.Rejected] reports a refused update once. A panic in a
+// check or an unmarshaler reaches the caller, and Update applies nothing
+// (see "Errors and panics" in the package docs).
 //
 // Update panics if ctx or fn is nil.
 func (s *Set) Update(ctx context.Context, origin string, fn func(*Tx) error) error {
@@ -86,25 +88,14 @@ func (s *Set) Update(ctx context.Context, origin string, fn func(*Tx) error) err
 		return err
 	}
 	if err := tx.errs.err(); err != nil {
-		// Unknown keys are errors of the program, which are not reported;
-		// the panic of a Clone function is a rejected value.
-		for e := range Errors(err) {
-			if _, ok := panicOf(e); ok {
-				s.metricRejected(e.Key, SourceOverride, RejectPanic, err)
-				break
-			}
-		}
-		return err
+		return err // unknown keys, errors of the program, which are not reported
 	}
 	if len(tx.changes) == 0 {
 		return nil
 	}
 	s.trace(ctx, "midflight: updating vars", "origin", origin, "vars", len(tx.changes))
 	a, err, wait := s.change(ctx, tx.changes)
-	switch {
-	case wait == ErrReentrant:
-		return reentrantError("Update called")
-	case wait != nil:
+	if wait != nil {
 		return &messageError{msg: updateCanceled("Update", wait), err: wait}
 	}
 	if err != nil && a.reason != 0 {
@@ -152,8 +143,8 @@ type Tx struct {
 	// to replace in constant time and an update of k changes costs O(k).
 	// A smaller update scans changes and allocates no map.
 	index map[entry]int
-	// errs holds the problems found while the changes are recorded:
-	// unknown keys and the panics of Clone functions.
+	// errs holds the problems found while the changes are recorded: the
+	// unknown keys.
 	errs errorList
 }
 
@@ -173,17 +164,13 @@ func (tx *Tx) run(fn func(*Tx) error) error {
 // field of a Group with [Group.Var].
 //
 // The var keeps its own copy of value, made by Override, so the caller
-// may modify value afterwards. A panic of the [WithClone] function that
-// copies it makes Update fail (see [PanicError]).
+// may modify value afterwards (see "Reading values" in the package docs).
 //
 // Override panics if v is nil or a var of another Set, or if the
 // function given to Update has returned.
 func (tx *Tx) Override[T any](v *Var[T], value T) {
 	tx.checkVar("Override", v)
-	if err := v.store(&value); err != nil {
-		tx.fail("Override", newErrorMsg(v.key, SourceOverride, tx.origin, err, fmt.Sprintf("midflight: %s: %v", v.key, err)))
-		return
-	}
+	v.store(&value)
 	tx.record("Override", layerUpdate{e: v, src: SourceOverride, st: staged{ok: true, value: value, origin: tx.origin}, given: true})
 }
 
@@ -429,20 +416,20 @@ type OverrideOp struct {
 // delays every later update. fn gets its own ops, which it may keep or
 // modify.
 //
-// A panic in fn is recovered, logged and reported (see [PanicError] and
-// PanicOnOverride), without its value if an operation is of a secret var.
-// The update stays applied, the other functions are called, and fn keeps
-// receiving operations. Values are encoded as text on the delivery
-// goroutine. An operation whose marshaler panics (see PanicMarshal) or
-// fails is left out and logged at Error.
+// A panic in fn is recovered and logged at Error (see [PanicError]),
+// without its value if an operation is of a secret var. The update stays
+// applied, the other functions are called, and fn keeps receiving
+// operations. Values are encoded as text on the delivery goroutine. An
+// operation whose marshaler fails is left out and logged at Error; the
+// panic of a marshaler is not recovered.
 //
-// Past 1024 updates waiting to be delivered, the updates are folded (see
-// [MetricsHooks.Folded]). Each var then keeps only its latest operation,
-// delivered in one call per origin, in the order of the latest update of
-// each origin. A call may thus miss intermediate operations, and a
-// function registered meanwhile may get operations applied before it. A
-// program that replicates should then resync its peers with
-// [Set.Overrides].
+// Past 1024 updates, or 65,536 changes, waiting to be delivered, the
+// updates are folded (see [MetricsHooks.Folded]). Each var then keeps only
+// its latest operation, delivered in one call per origin, in the order of
+// the latest update of each origin. A call may thus miss intermediate
+// operations, and a function registered meanwhile may get operations
+// applied before it. A program that replicates should then resync its
+// peers with [Set.Overrides].
 //
 // If ctx is already done, OnOverride returns without registering fn.
 // After stop is called, fn is not called again, although a call already
@@ -571,22 +558,17 @@ type overrideCall struct {
 
 // callOverride calls the functions of c that are not stopped with its
 // origin and operations, encoded as OverrideOps (see pendingOp.op), each
-// function with its own slice. It returns the errors of the panics it
-// recovered: of the marshalers of values, whose operations are left out,
-// and of the functions, without their value if an operation is of a
-// secret var. Only Set.notify calls it, with no lock of s held.
+// function with its own slice. It returns the errors of the panics of the
+// functions, which it recovers, without their value if an operation is of
+// a secret var. The panic of a marshaler of a value goes on. Only
+// Set.notify calls it, with no lock of s held.
 func (s *Set) callOverride(c *overrideCall) []error {
 	var errs []error
 	ops := make([]OverrideOp, 0, len(c.ops))
 	var secret *base // a var of the ops that is secret, whose value a panic may show
 	for _, p := range c.ops {
 		b := p.e.common()
-		var op OverrideOp
-		var err error
-		if pe := catch(PanicMarshal, func() { op, err = p.op() }); pe != nil {
-			errs = append(errs, newError(b.key, SourceOverride, p.st.origin, b.redactPanic(pe)))
-			continue
-		}
+		op, err := p.op()
 		if err != nil {
 			s.encodeFailed(p, err)
 			continue
@@ -607,7 +589,7 @@ func (s *Set) callOverride(c *overrideCall) []error {
 		if h.stopped.Load() {
 			continue
 		}
-		if p := catch(PanicOnOverride, func() { h.fn(c.origin, slices.Clone(ops)) }); p != nil {
+		if p := catch(panicOnOverride, func() { h.fn(c.origin, slices.Clone(ops)) }); p != nil {
 			if secret != nil {
 				p = secret.redactPanic(p)
 			}

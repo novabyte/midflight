@@ -461,80 +461,44 @@ func TestGroupRef(t *testing.T) {
 	}()
 }
 
-// TestRefChecks checks that a Set check that reads fields with Ref.In is
-// skipped when they do not change, and names only them in its error, and
-// that one that calls Ref.Load fails its update, at Init and at every
-// later run, as for Var.Load: for a field given with Field and for one
-// bound from its tag.
+// TestRefChecks checks that a Set check that reads fields with Ref.In gets
+// the values of the update, and names only them in its error.
 func TestRefChecks(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard))
 	def := nkDefaults()
 	g := bindNakama(s, def)
 	ping, pong, port := g.Ref(&def.Socket.PingPeriodMs), g.Ref(&def.Socket.PongWaitMs), g.Ref(&def.Socket.Port)
-	runs := 0
 	s.Check(func(snap *Snapshot) error {
-		runs++
 		if port.In(snap) == 1234 || ping.In(snap) >= pong.In(snap) {
 			return errors.New("bad socket")
-		}
-		return nil
-	})
-	var load atomic.Pointer[func()]
-	s.Check(func(*Snapshot) error {
-		if fn := load.Load(); fn != nil {
-			(*fn)()
 		}
 		return nil
 	})
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	level := g.Var(&def.Logger.Level)
-	if err := level.Override(t.Context(), "debug", "admin"); err != nil || runs != 1 {
-		t.Errorf("override of a var that the check did not read: %v, %d runs", err, runs)
+	if err := g.Var(&def.Logger.Level).Override(t.Context(), "debug", "admin"); err != nil {
+		t.Errorf("override of a var that the check does not read: %v", err)
 	}
 	err := g.Var(&def.Socket.Port).Override(t.Context(), 1234, "admin")
-	if err == nil || err.Error() != `midflight: bad socket (read socket.port from override "admin")` || runs != 2 {
-		t.Errorf("override of a var that the check read: %v, %d runs", err, runs)
+	if err == nil || err.Error() != `midflight: bad socket (read socket.port from override "admin")` {
+		t.Errorf("override of a var that the check reads: %v", err)
 	}
-	for name, fn := range map[string]func(){
-		"socket.port":         func() { port.Load() },
-		"socket.idle_timeout": func() { g.Ref(&def.Socket.IdleTimeout).Load() },
-	} {
-		load.Store(&fn)
-		wantError(t, level.Override(t.Context(), "warn", "admin"), "check read "+name+" with Load")
-	}
-	load.Store(nil)
-	if err := level.Override(t.Context(), "warn", "admin"); err != nil {
-		t.Error(err)
-	}
-
-	// At Init, for a field bound from its tag.
-	s2 := New(WithLogger(discard))
-	def2 := nkDefaults()
-	g2 := bindNakama(s2, def2)
-	idle := g2.Ref(&def2.Socket.IdleTimeout)
-	s2.Check(func(*Snapshot) error { _ = idle.Load(); return nil })
-	wantError(t, s2.Init(t.Context()), "check read socket.idle_timeout with Load")
 }
 
 // TestRefBeforeInit checks that Ref.Load and Ref.In before Init return the
-// defaults and record the read before Init (see Var.readEarly), as
-// Var.Load does, for a field bound from its tag too.
+// defaults, as Var.Load does, for a field bound from its tag too.
 func TestRefBeforeInit(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard))
 	def := nkDefaults()
 	g := bindNakama(s, def)
-	if got := g.Ref(&def.Socket.IdleTimeout).Load(); got != time.Minute || !s.keys["socket.idle_timeout"].readBefore().Load() {
-		t.Errorf("Load() = %v, read before Init %v", got, s.keys["socket.idle_timeout"].readBefore().Load())
+	if got := g.Ref(&def.Socket.IdleTimeout).Load(); got != time.Minute {
+		t.Errorf("Load() = %v", got)
 	}
-	if got := g.Ref(&def.Socket.Port).In(s.Snapshot()); got != 7350 || !s.keys["socket.port"].readBefore().Load() {
+	if got := g.Ref(&def.Socket.Port).In(s.Snapshot()); got != 7350 {
 		t.Errorf("In() = %v", got)
-	}
-	if s.keys["socket.pong_wait_ms"].readBefore().Load() {
-		t.Error("a var not read is recorded")
 	}
 }
 
@@ -1259,11 +1223,11 @@ func TestGroupSectionPanics(t *testing.T) {
 // TestGroupSectionChecks checks the Check of the group of a section, on a
 // tree that has secret fields in other sections: its errors start with the
 // key of the section and show their message unless the section has a
-// secret field, it runs again only when a var of the section changes, a
-// Set check that calls Load on a section fails, and Observe on a section
-// is called only for the changes of its vars. Before, the only check of a
-// section was Group.Check on the whole tree, whose errors were always
-// redacted, naming a secret of another section.
+// secret field, it runs on every update, also one that changes no var of
+// the section, and Observe on a section is called only for the changes of
+// its vars. Before, the only check of a section was Group.Check on the
+// whole tree, whose errors were always redacted, naming a secret of
+// another section.
 func TestGroupSectionChecks(t *testing.T) {
 	t.Parallel()
 	path := writeFile(t, "socket: {ping_period_ms: 15000}\n")
@@ -1271,9 +1235,6 @@ func TestGroupSectionChecks(t *testing.T) {
 	def := nkDefaults()
 	g := bindNakama(s, def)
 	sock, steam, session := g.Section(def.Socket), g.Section(def.Social.Steam), g.Section(&def.Session)
-	if sock.secret != nil || steam.secret == nil || session.secret == nil || g.secret == nil {
-		t.Fatalf("secrets: %v %v %v", sock.secret, steam.secret, session.secret)
-	}
 	var runs atomic.Int32
 	sock.Check(func(c nkSocket) error {
 		runs.Add(1)
@@ -1294,13 +1255,6 @@ func TestGroupSectionChecks(t *testing.T) {
 		}
 		return nil
 	})
-	var load atomic.Bool
-	s.Check(func(*Snapshot) error {
-		if load.Load() {
-			_ = sock.Load()
-		}
-		return nil
-	})
 	var mu sync.Mutex
 	var seen []int
 	stop := sock.Observe(t.Context(), func(c nkSocket) {
@@ -1316,12 +1270,12 @@ func TestGroupSectionChecks(t *testing.T) {
 		t.Errorf("%d runs at Init", runs.Load())
 	}
 
-	// A var outside the section: the check is skipped.
-	if err := g.Var(&def.Logger.Level).Override(t.Context(), "debug", "admin"); err != nil || runs.Load() != 1 {
+	// A var outside the section, then one of the section: the check runs
+	// on both updates.
+	if err := g.Var(&def.Logger.Level).Override(t.Context(), "debug", "admin"); err != nil || runs.Load() != 2 {
 		t.Errorf("override of logger.level: %v, %d runs", err, runs.Load())
 	}
-	// A var of the section: the check runs again.
-	if err := g.Var(&def.Socket.Port).Override(t.Context(), 7351, "admin"); err != nil || runs.Load() != 2 {
+	if err := g.Var(&def.Socket.Port).Override(t.Context(), 7351, "admin"); err != nil || runs.Load() != 3 {
 		t.Errorf("override of socket.port: %v, %d runs", err, runs.Load())
 	}
 	// The values of a restart (the fields bound from their tags are
@@ -1343,9 +1297,6 @@ func TestGroupSectionChecks(t *testing.T) {
 	if err := s.Reload(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	load.Store(true)
-	wantError(t, g.Var(&def.Logger.Level).Override(t.Context(), "warn", "admin"), "check read the group socket with Load")
-	load.Store(false)
 	if err := s.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1359,21 +1310,17 @@ func TestGroupSectionChecks(t *testing.T) {
 }
 
 // TestGroupSectionBeforeInit checks that the group of a section reads the
-// defaults before Init and records the reads of its vars only as reads
-// before Init.
+// defaults before Init.
 func TestGroupSectionBeforeInit(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard))
 	def := nkDefaults()
 	g := bindNakama(s, def)
-	if got := g.Section(def.Social.Apple).Load(); got != (nkApple{}) || !s.keys["social.apple.bundle_id"].readBefore().Load() {
+	if got := g.Section(def.Social.Apple).Load(); got != (nkApple{}) {
 		t.Errorf("Load() = %+v", got)
 	}
-	if got := g.Section(def.Socket).In(s.Snapshot()); got.Port != 7350 || !s.keys["socket.port"].readBefore().Load() {
+	if got := g.Section(def.Socket).In(s.Snapshot()); got.Port != 7350 {
 		t.Errorf("In() = %+v", got)
-	}
-	if s.keys["name"].readBefore().Load() || s.keys["logger.level"].readBefore().Load() {
-		t.Error("a read of a section recorded a var outside it")
 	}
 }
 

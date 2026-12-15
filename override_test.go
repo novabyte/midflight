@@ -80,7 +80,7 @@ func TestOnOverride(t *testing.T) {
 	}
 	wantError(t, a.Override(t.Context(), 101, "admin"), "is not between")
 	wantError(t, a.Override(t.Context(), 60, "admin"), "a exceeds b")
-	wantError(t, a.Override(t.Context(), 77, "admin"), "panic: check bug")
+	wantPanicMsg(t, "check bug", func() { a.Override(t.Context(), 77, "admin") })
 	wantError(t, patch(s, "a", "x", "admin"), "midflight: a: ")
 	wantError(t, port.Override(t.Context(), 82, "admin"), "restart-only")
 	err := port.ClearOverride(t.Context(), "ops")
@@ -443,38 +443,37 @@ func (b *overrideMarshalBug) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// TestOverrideMarshalBug checks that an override whose value cannot be
-// encoded is applied but left out of the OnOverride call, which keeps the
-// other operations; a marshaler panic is logged and reported, an error
-// logged. Overrides leaves out a value whose marshaler fails and lets a
-// marshaler panic reach the caller.
+// TestOverrideMarshalBug checks that an override whose marshaler fails is
+// applied but left out of the OnOverride call, which keeps the other
+// operations, and logged at Error. Overrides leaves out a value whose
+// marshaler fails and lets a marshaler panic reach the caller.
 func TestOverrideMarshalBug(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
-	s := New(WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithLogger(textLogger(&logs, false)))
 	v := s.Define("v", overrideMarshalBug("ok"), "", Dynamic())
 	w := s.Define("w", 1, "", Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var calls opCalls
-	s.OnOverride(context.Background(), calls.record)
-	for _, text := range []string{"panic", "fail"} {
-		if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
-			tx.Override(v, overrideMarshalBug(text))
-			tx.Override(w, 2)
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	stop := s.OnOverride(context.Background(), calls.record)
+	if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
+		tx.Override(v, overrideMarshalBug("fail"))
+		tx.Override(w, 2)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+	syncSet(t, s)
+	// The delivery goroutine does not recover the panic of the marshaler of
+	// an operation, so no OnOverride function gets the one below.
+	stop()
 	if err := v.Override(t.Context(), "panic", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
-	calls.want(t, opCall{"admin", []OverrideOp{replace("w", "2")}}, opCall{"admin", []OverrideOp{replace("w", "2")}})
-	r.wantPanics(t, "v/marshal", "v/marshal", "v/marshal", "v/marshal") // from the change logs and the OnOverride calls
+	calls.want(t, opCall{"admin", []OverrideOp{replace("w", "2")}})
 	for _, want := range []string{
 		`level=ERROR msg="midflight: override not reported: its value cannot be encoded" key=v origin=admin err=`,
 		`marshal failure`,
@@ -564,15 +563,14 @@ func TestOnOverrideNotFolded(t *testing.T) {
 	calls.want(t, opCall{"slow", []OverrideOp{replace("a", "2")}}, opCall{"fast", []OverrideOp{replace("a", "3")}})
 }
 
-// TestOnOverridePanic checks that a panic in fn is logged and reported
-// (redacted if the call has an operation of a secret var), keeps the
-// override applied and the change successful, and does not keep the
-// operations from other functions. fn stays registered.
+// TestOnOverridePanic checks that a panic in fn is logged (redacted if the
+// call has an operation of a secret var), keeps the override applied and
+// the change successful, and does not keep the operations from other
+// functions. fn stays registered.
 func TestOnOverridePanic(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
-	s := New(WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithLogger(textLogger(&logs, false)))
 	a := s.Define("a", 0, "", Dynamic())
 	token := s.Define("token", "", "", Secret(), Dynamic())
 	if err := s.Init(t.Context()); err != nil {
@@ -606,7 +604,6 @@ func TestOnOverridePanic(t *testing.T) {
 	if calls != 3 || others != 3 {
 		t.Errorf("%d calls and %d of the other function, want 3 each", calls, others)
 	}
-	r.wantPanics(t, "a/on_override", "/on_override")
 	for _, want := range []string{
 		`level=ERROR msg="midflight: OnOverride function panicked, override applied" key=a origin=admin err="midflight: admin: a: panic: hook bug 1" stack="goroutine `,
 		`level=ERROR msg="midflight: OnOverride function panicked, override applied" origin=admin err="midflight: admin: panic: (redacted, as token is secret)"`,
@@ -617,9 +614,6 @@ func TestOnOverridePanic(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "s3cret") {
 		t.Errorf("secret in the logs:\n%s", logs.String())
-	}
-	if got, want := PanicOnOverride.String(), "on_override"; got != want {
-		t.Errorf("PanicOnOverride = %q, want %q", got, want)
 	}
 }
 

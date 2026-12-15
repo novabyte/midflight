@@ -6,30 +6,27 @@ package midflight
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 	"time"
 )
 
 // recorder records the calls of the MetricsHooks that metrics returns: Read
-// calls as readCalls, the other hooks as strings, QueueDepth values and
-// Folded counts as ints. It is safe for concurrent use.
+// calls as readCalls, Folded counts as ints and the other hooks as
+// strings. It is safe for concurrent use.
 type recorder struct {
 	mu       sync.Mutex
 	reads    []readCall
 	changed  []string // key=source
 	rejected []string // key/source/reason
 	failed   []string // paths
-	panics   []string // key/kind
-	depths   []int    // of QueueDepth
-	folded   []int    // of Folded
+	folded   []int    // of Folded, in the order of the calls
 }
 
 // readCall holds the arguments of a call of MetricsHooks.Read.
@@ -41,7 +38,7 @@ type readCall struct {
 }
 
 // metrics returns MetricsHooks that record their calls in r. Rejected panics
-// if it gets a nil error, and Panicked if its error is not a *PanicError.
+// if it gets a nil error.
 func (r *recorder) metrics() MetricsHooks {
 	return MetricsHooks{
 		Read: func(trigger Trigger, d time.Duration, changes int, err error) {
@@ -67,34 +64,11 @@ func (r *recorder) metrics() MetricsHooks {
 			defer r.mu.Unlock()
 			r.failed = append(r.failed, path)
 		},
-		Panicked: func(key string, kind PanicKind, err error) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if _, ok := errors.AsType[*PanicError](err); !ok {
-				panic("Panicked without a PanicError")
-			}
-			r.panics = append(r.panics, key+"/"+kind.String())
-		},
-		QueueDepth: func(n int) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			r.depths = append(r.depths, n)
-		},
 		Folded: func(n int) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			r.folded = append(r.folded, n)
 		},
-	}
-}
-
-// wantPanics checks the panics reported to Panicked, as key/kind strings.
-func (r *recorder) wantPanics(t *testing.T, want ...string) {
-	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !slices.Equal(r.panics, want) {
-		t.Errorf("panics reported %q, want %q", r.panics, want)
 	}
 }
 
@@ -178,6 +152,22 @@ func TestMetrics(t *testing.T) {
 	}
 }
 
+// TestRejectReasonValues checks that the RejectReasons keep their values
+// and names, which metrics may store, now that RejectPanic (5) is gone:
+// RejectRequired stays 6, and 5 has no name.
+func TestRejectReasonValues(t *testing.T) {
+	t.Parallel()
+	for r, want := range map[RejectReason]string{RejectParse: "parse", RejectCheck: "check", RejectSetCheck: "set_check",
+		RejectRestartOnly: "restart_only", 5: "unknown", RejectRequired: "required"} {
+		if got := r.String(); got != want {
+			t.Errorf("RejectReason(%d) = %q, want %q", int(r), got, want)
+		}
+	}
+	if RejectRequired != 6 {
+		t.Errorf("RejectRequired = %d, want 6", int(RejectRequired))
+	}
+}
+
 // TestMetricsWatch checks the triggers of the updaters, and that a missing
 // file is reported once, not at every poll.
 func TestMetricsWatch(t *testing.T) {
@@ -218,229 +208,197 @@ func TestMetricsWatch(t *testing.T) {
 	})
 }
 
-// TestMetricsPanics checks that a panic in a MetricsHooks function is
-// recovered. Init fails with it; after Init it is logged and reported to
-// Panicked. A panic in Panicked itself is only logged.
+// TestMetricsPanics checks the panics of MetricsHooks functions. One of
+// Changed, which the delivery goroutine calls, is recovered: Init returns
+// it for the values it delivers, and after Init it is logged at Error with
+// its stack. One of Rejected or Read, which the goroutine of the update
+// calls, reaches the caller, and a later Override works.
 func TestMetricsPanics(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
-	var armed atomic.Bool // the hooks panic
-	panicked := 0
-	m := r.metrics()
-	read, changed, rejected, report := m.Read, m.Changed, m.Rejected, m.Panicked
-	m.Read = func(trigger Trigger, d time.Duration, changes int, err error) {
-		read(trigger, d, changes, err)
-		if trigger == TriggerInit {
-			panic("read hook")
-		}
-	}
-	m.Changed = func(key string, src Source) {
-		changed(key, src)
-		if armed.Load() {
-			panic("changed hook")
-		}
-	}
-	m.Rejected = func(key string, src Source, reason RejectReason, err error) {
-		rejected(key, src, reason, err)
-		panic("rejected hook")
-	}
-	m.Panicked = func(key string, kind PanicKind, err error) {
-		report(key, kind, err)
-		if panicked++; key == "a" {
-			panic("panicked hook")
-		}
+	var armed atomic.Bool // Read panics
+	m := MetricsHooks{
+		Read: func(Trigger, time.Duration, int, error) {
+			if armed.Load() {
+				panic("read hook")
+			}
+		},
+		Changed:  func(string, Source) { panic("changed hook") },
+		Rejected: func(string, Source, RejectReason, error) { panic("rejected hook") },
 	}
 	path := writeFile(t, "a: 1\n")
 	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(m))
-	a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
-	err := s.Init(t.Context())
-	wantPanic(t, err, "read hook", "", "MetricsHooks.Read")
+	a := s.Define("a", 0, "", Dynamic(), Between(0, 10))
+	wantPanic(t, s.Init(t.Context()), "changed hook", "", "MetricsHooks.Changed")
 	wantValue(t, a, 1, SourceFile)
+	if strings.Contains(logs.String(), "changed hook") {
+		t.Errorf("the panic of Init, which returns it, is logged:\n%s", logs.String())
+	}
 
-	armed.Store(true)
 	if err := a.Override(t.Context(), 2, "admin"); err != nil {
 		t.Fatalf("Override: %v", err)
 	}
 	syncSet(t, s)
 	wantValue(t, a, 2, SourceOverride)
-	wantPanic(t, a.Override(t.Context(), 13, "admin"), "check bug", "a", "admin") // and the Rejected hook panics
-	r.wantPanics(t, "/metrics", "/metrics", "a/check", "/metrics")
-	if panicked != 4 {
-		t.Errorf("Panicked called %d times, want 4", panicked)
+	want := `level=ERROR msg="midflight: metrics hook panicked" origin=MetricsHooks.Changed err="midflight: MetricsHooks.Changed: panic: changed hook" stack="goroutine `
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("no record %s in\n%s", want, logs.String())
 	}
-	for _, want := range []string{
-		`level=ERROR msg="midflight: metrics hook panicked" origin=MetricsHooks.Changed err="midflight: MetricsHooks.Changed: panic: changed hook" stack="goroutine `,
-		`level=ERROR msg="midflight: metrics hook panicked" origin=MetricsHooks.Panicked err="midflight: MetricsHooks.Panicked: panic: panicked hook" stack="goroutine `,
-		`level=ERROR msg="midflight: metrics hook panicked" origin=MetricsHooks.Rejected err="midflight: MetricsHooks.Rejected: panic: rejected hook" stack="goroutine `,
-	} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("no record %s in\n%s", want, logs.String())
-		}
-	}
-	if strings.Contains(logs.String(), "read hook") {
-		t.Errorf("the panic of Init, which returns it, is logged:\n%s", logs.String())
+
+	wantPanicMsg(t, "rejected hook", func() { a.Override(t.Context(), 11, "admin") })
+	armed.Store(true)
+	wantPanicMsg(t, "read hook", func() { s.Reload(t.Context()) })
+	wantValue(t, a, 2, SourceOverride)
+	if err := a.Override(t.Context(), 3, "admin"); err != nil {
+		t.Fatalf("Override after the panics: %v", err)
 	}
 }
 
-// TestPanicsPastErrorCap checks that every panic of a read is reported to
-// Panicked and logged by the updaters with its stack. This includes the
-// panics past maxErrors, which Init and Reload only count in their error.
-func TestPanicsPastErrorCap(t *testing.T) {
+// TestMetricsFolded checks MetricsHooks.Folded and the Warn of an episode
+// of folding. The goroutine of each update that folds calls Folded before
+// the update returns, with no lock of the Set held: with the updates that
+// the fold it starts merges (limit+1), then 1 for each update merged into
+// that fold, whether an override, a Set.Update, the clearing of an
+// override or a Reload. The counts add up to the updates of the fold, and
+// only the update that starts the episode logs the Warn. Before, the
+// delivery goroutine also reported folds, with the depth of the queue, one
+// goroutine at a time.
+func TestMetricsFolded(t *testing.T) {
 	t.Parallel()
-	const n = maxErrors + 2
-	var logs syncBuffer
-	var r recorder
-	path := writeFile(t, strings.ReplaceAll(manyUnknownKeys(n), ": 1", ": 13"))
-	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
-	for i := range n {
-		s.Define(fmt.Sprintf("k%d", i), 0, "", Dynamic(), Check(checkBug))
-	}
-	err := s.Init(t.Context())
-	wantError(t, err, "midflight: and 2 more errors")
-	if got := len(r.panics); got != n {
-		t.Errorf("Init: %d panics reported, want %d", got, n)
-	}
-	replaceFile(t, path, manyUnknownKeys(n))
-	if err := s.Reload(t.Context()); err != nil {
+	const limit = 3
+	var (
+		logs syncBuffer
+		s    *Set
+		// updating is true while the test goroutine makes an update. Only
+		// that goroutine writes it, so a call of Folded from another
+		// goroutine finds it false, and -race reports it.
+		updating bool
+		got      []int // of Folded
+	)
+	fsys := fstest.MapFS{"config.yaml": {Data: []byte("g: 1\n")}}
+	m := MetricsHooks{Folded: func(n int) {
+		if !updating {
+			t.Errorf("Folded(%d) called once its update had returned", n)
+		}
+		for name, mu := range map[string]interface {
+			TryLock() bool
+			Unlock()
+		}{"readMu": s.readMu, "updateMu": s.updateMu, "mu": &s.mu, "queueMu": &s.queueMu} {
+			// The delivery goroutine is stuck in an observer, and holds no
+			// lock, so a held lock is held by the caller.
+			if !mu.TryLock() {
+				t.Errorf("Folded(%d) called with %s held", n, name)
+				continue
+			}
+			mu.Unlock()
+		}
+		got = append(got, n)
+	}}
+	s = New(WithFiles("config.yaml"), WithFS(fsys), WithLogger(textLogger(&logs, false)), WithMetricsHooks(m), withMaxQueue(limit))
+	a := s.Define("a", 0, "", Dynamic())
+	b := s.Define("b", 0, "", Dynamic())
+	g := s.Define("g", 0, "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	replaceFile(t, path, strings.ReplaceAll(manyUnknownKeys(n), ": 1", ": 13"))
-	_, err = s.reloadAs(t.Context(), TriggerSignal)
-	s.logReloadFailure("signal", err)
-	if got := len(r.panics); got != 2*n {
-		t.Errorf("Init and a reload: %d panics reported, want %d", got, 2*n)
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.Observe(context.Background(), func(c Change[int]) {
+		if c.Value == 1 {
+			close(entered)
+			<-release
+		}
+	})
+	update := func(fn func() error) {
+		t.Helper()
+		updating = true
+		err := fn()
+		updating = false
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := strings.Count(logs.String(), `stack="goroutine `); got != n {
-		t.Errorf("reload: %d panics logged with their stack, want %d", got, n)
+	update(func() error { return a.Override(t.Context(), 1, "admin") })
+	<-entered // the observer holds the delivery goroutine
+	for v := 2; v <= limit+1; v++ {
+		update(func() error { return a.Override(t.Context(), v, "admin") })
 	}
+	if len(got) != 0 || strings.Contains(logs.String(), "updates folded") {
+		t.Fatalf("Folded got %v with %d updates waiting:\n%s", got, limit, logs.String())
+	}
+	update(func() error { return a.Override(t.Context(), limit+2, "admin") }) // folds those waiting and itself
+	want := `level=WARN msg="midflight: updates folded, delivery is behind" updates=4 waiting=5`
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("no record %s once the update returned:\n%s", want, logs.String())
+	}
+	update(func() error {
+		return s.Update(t.Context(), "ops", func(tx *Tx) error { tx.Override(b, 7); return nil })
+	})
+	update(func() error { return a.ClearOverride(t.Context(), "admin") })
+	fsys["config.yaml"] = &fstest.MapFile{Data: []byte("g: 2\n")}
+	update(func() error { return s.Reload(t.Context()) })
+
+	if want := []int{limit + 1, 1, 1, 1}; !slices.Equal(got, want) {
+		t.Errorf("Folded got %v, want %v", got, want)
+	}
+	s.queueMu.Lock()
+	folded := s.fold.updates
+	s.queueMu.Unlock()
+	sum := 0
+	for _, n := range got {
+		sum += n
+	}
+	if sum != folded || folded != limit+4 {
+		t.Errorf("Folded counts add up to %d, the fold holds %d updates; want %d", sum, folded, limit+4)
+	}
+	close(release)
+	syncSet(t, s)
+	if n := strings.Count(logs.String(), "updates folded"); n != 1 || len(got) != 4 {
+		t.Errorf("%d warnings and %d calls of Folded after delivery, want 1 and 4:\n%s", n, len(got), logs.String())
+	}
+	wantValue(t, a, 0, SourceDefault)
+	wantValue(t, b, 7, SourceOverride)
+	wantValue(t, g, 2, SourceFile)
 }
 
-// TestMetricsQueueDepth checks MetricsHooks.QueueDepth:
-//   - it follows the number of updates waiting to be delivered, including
-//     the run being delivered: it rises while updates wait for a slow
-//     observer, falls as they are delivered (those that waited, together)
-//     and ends at 0;
-//   - it is called with no lock of the Set held, so it may read the Set and
-//     make an update, whose depth it then reports;
-//   - its panic is logged and reported to Panicked, also during Init, which
-//     does not return it.
-func TestMetricsQueueDepth(t *testing.T) {
+// TestMetricsFoldedPanic checks that a panic of MetricsHooks.Folded
+// reaches the caller of the update that folded, with the update applied
+// and the locks of the Set released, so that delivery, Sync and later
+// updates work. Before, the panic was recovered and logged.
+func TestMetricsFoldedPanic(t *testing.T) {
 	t.Parallel()
-	t.Run("depths", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			var r recorder
-			m := r.metrics()
-			record := m.QueueDepth
-			var s *Set
-			var b *Var[int]
-			updated := false // the hook made its update; its calls never overlap
-			m.QueueDepth = func(n int) {
-				for name, mu := range map[string]interface {
-					TryLock() bool
-					Unlock()
-				}{"updateMu": s.updateMu, "mu": &s.mu, "queueMu": &s.queueMu} {
-					// Another goroutine of the Set may hold the lock for a
-					// moment, so count it as held by the caller only if it
-					// stays held while this goroutine yields.
-					held := true
-					for range 1000 {
-						if mu.TryLock() {
-							mu.Unlock()
-							held = false
-							break
-						}
-						runtime.Gosched()
-					}
-					if held {
-						t.Errorf("QueueDepth(%d) called with %s held", n, name)
-					}
-				}
-				_ = s.Status()
-				record(n)
-				if n == 3 && !updated { // while the observer holds the goroutine of the Set
-					updated = true
-					if err := b.Override(context.Background(), 7, "hook"); err != nil {
-						t.Error(err)
-					}
-				}
-			}
-			s = New(WithLogger(discard), WithMetricsHooks(m))
-			a := s.Define("a", 0, "", Dynamic())
-			b = s.Define("b", 0, "", Dynamic())
-			if err := s.Init(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			entered, release := make(chan struct{}), make(chan struct{})
-			var got []int
-			a.Observe(context.Background(), func(c Change[int]) {
-				got = append(got, c.Value)
-				if c.Value == 1 {
-					close(entered)
-					<-release
-				}
-			})
-			for v := 1; v <= 5; v++ {
-				if err := a.Override(t.Context(), v, "admin"); err != nil {
-					t.Fatal(err)
-				}
-				if v == 1 {
-					<-entered // the observer holds the goroutine of the Set
-				}
-			}
-			close(release)
-			synctest.Wait() // delivered, and the goroutine exited
-			// 1 to 3 for a=1 to 3, 4 for the update of the hook, 5 and 6
-			// for a=4 and 5, then 5 once a=1 is delivered, and 0 once the 5
-			// updates that waited are delivered together.
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if want := []int{1, 2, 3, 4, 5, 6, 5, 0}; !slices.Equal(r.depths, want) {
-				t.Errorf("QueueDepth got %v, want %v", r.depths, want)
-			}
-			if want := []int{0, 1, 5}; !slices.Equal(got, want) {
-				t.Errorf("observer got %v, want %v", got, want)
-			}
-			wantValue(t, b, 7, SourceOverride)
-		})
+	s := New(WithLogger(discard), withMaxQueue(1), WithMetricsHooks(MetricsHooks{Folded: func(int) { panic("folded hook") }}))
+	a := s.Define("a", 0, "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var got []int // of the observer, read once delivered
+	a.Observe(context.Background(), func(c Change[int]) {
+		got = append(got, c.Value)
+		if c.Value == 1 {
+			close(entered)
+			<-release
+		}
 	})
-	t.Run("panic", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			var logs syncBuffer
-			var r recorder
-			m := r.metrics()
-			m.QueueDepth = func(n int) {
-				if n > 0 {
-					panic("depth hook")
-				}
-			}
-			path := writeFile(t, "a: 1\n")
-			s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(m))
-			a := s.Define("a", 0, "", Dynamic())
-			entered, release := make(chan struct{}), make(chan struct{})
-			a.Observe(context.Background(), func(c Change[int]) {
-				if c.Value == 1 {
-					close(entered)
-					<-release
-				}
-			})
-			done := make(chan error, 1)
-			go func() { done <- s.Init(t.Context()) }()
-			<-entered
-			synctest.Wait() // Init reported its notification, and waits for it
-			close(release)
-			if err := <-done; err != nil {
-				t.Errorf("Init: %v", err)
-			}
-			synctest.Wait()
-			wantValue(t, a, 1, SourceFile)
-			r.wantPanics(t, "/metrics")
-			want := `level=ERROR msg="midflight: metrics hook panicked" origin=MetricsHooks.QueueDepth err="midflight: MetricsHooks.QueueDepth: panic: depth hook" stack="goroutine `
-			if n := strings.Count(logs.String(), want); n != 1 {
-				t.Errorf("%d records %s, want 1, in\n%s", n, want, logs.String())
-			}
-		})
-	})
+	if err := a.Override(t.Context(), 1, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if err := a.Override(t.Context(), 2, "admin"); err != nil { // waits
+		t.Fatal(err)
+	}
+	wantPanicMsg(t, "folded hook", func() { a.Override(t.Context(), 3, "admin") }) // folds 2 and 3
+	wantValue(t, a, 3, SourceOverride)
+	close(release)
+	syncSet(t, s)
+	if err := a.Override(t.Context(), 4, "admin"); err != nil { // nothing waits: no fold
+		t.Fatalf("Override after the panic: %v", err)
+	}
+	syncSet(t, s)
+	if want := []int{0, 1, 3, 4}; !slices.Equal(got, want) {
+		t.Errorf("observer got %v, want %v", got, want)
+	}
+	if n := s.Status().Pending; n != 0 {
+		t.Errorf("Status().Pending = %d after Sync, want 0", n)
+	}
 }

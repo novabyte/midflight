@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/netip"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -395,42 +394,23 @@ func (p *panicText) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// TestUnmarshalerPanics checks that an unmarshaler panic becomes the
-// update's error, with the key and origin of the text, from files,
-// environment (comma lists too), flags and overrides. A file is not read
-// further, and the decoders stay usable.
+// TestUnmarshalerPanics checks that the panic of an unmarshaler of a
+// value of the environment, here an item of a comma list, reaches the
+// caller of Init, and that a Reload then makes the first read (see
+// TestPanicsReachCaller for the other sources).
 func TestUnmarshalerPanics(t *testing.T) {
-	// Not parallel: t.Setenv.
-	t.Setenv("UNMARSHALPANIC_L", "x, boom")
-	var r recorder
-	path := writeFile(t, "a: boom\nb: x\n")
-	s := New(WithFiles(path), WithEnvPrefix("UNMARSHALPANIC"), WithFlags(newFlags()), WithLogger(discard), WithMetricsHooks(r.metrics()))
-	a := s.Define("a", panicText("d"), "", Dynamic())
-	b := s.Define("b", 0, "", Dynamic())
-	s.Define("l", []panicText(nil), "", Dynamic())
-	s.flags.Parse(nil)
-	wantPanic(t, s.flags.Set("a", "boom"), "unmarshal bug", "a", "-a")
-	err := s.Init(t.Context())
-	errs := slices.Collect(Errors(err))
-	if len(errs) != 2 {
-		t.Fatalf("errors %v, want 2, as the file is not read further", err)
-	}
-	wantPanic(t, errs[0], "unmarshal bug", "a", path+":1:4")
-	wantPanic(t, errs[1], "unmarshal bug", "l", "$UNMARSHALPANIC_L")
-	os.Unsetenv("UNMARSHALPANIC_L")
-	replaceFile(t, path, "a: v\nb: 2\n")
-	if err := s.Reload(t.Context()); err != nil { // reads the environment again, as Init does
+	t.Parallel()
+	env := map[string]string{"UP_L": "x, boom"}
+	s := New(WithEnvPrefix("UP"), WithLookupEnv(mapEnv(env)), WithLogger(discard))
+	l := s.Define("l", []panicText(nil), "", Dynamic())
+	wantPanicMsg(t, "unmarshal bug", func() { s.Init(t.Context()) })
+	env["UP_L"] = "x, y"
+	if err := s.Reload(t.Context()); err != nil { // reads the environment, as Init does
 		t.Fatal(err)
 	}
-	wantValue(t, a, "v", SourceFile)
-	wantValue(t, b, 2, SourceFile)
-
-	replaceFile(t, path, "a: boom\nb: 3\n")
-	wantPanic(t, s.Reload(t.Context()), "unmarshal bug", "a", path+":1:4")
-	wantPanic(t, patch(s, "a", "boom", "admin"), "unmarshal bug", "a", "admin")
-	wantValue(t, a, "v", SourceFile)
-	wantValue(t, b, 2, SourceFile)
-	r.wantPanics(t, "a/unmarshal", "a/unmarshal", "l/unmarshal", "a/unmarshal", "a/unmarshal")
+	if got := l.Load(); !slices.Equal(got, []panicText{"x", "y"}) {
+		t.Errorf("l = %q, want [x y]", got)
+	}
 }
 
 // TestTextMerge checks that the environment merges onto the files, a flag

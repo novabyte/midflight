@@ -24,7 +24,7 @@ import (
 type Group[T any] struct {
 	set    *Set
 	prefix string
-	name   string // how errors name the group (see loadName)
+	name   string // how errors name the group (see groupName)
 	def    T      // with the fields that are not bound
 	clone  func(T) T
 	fields []boundField
@@ -37,13 +37,11 @@ type Group[T any] struct {
 	ptrs  []ptrSection
 	arena reflect.Type
 	// tree copies the structs of the group for readers, as clone, if the
-	// group has pointer sections and T is not given to WithClone (see
-	// copyTree).
+	// group has pointer sections (see copyTree).
 	tree *treeCopy
 	// addrs are the exported fields of *def that Bind met, at any depth,
 	// so that Var and Ref find the field given to them.
-	addrs  []fieldAddr
-	secret *base // the var of the first secret field, if any
+	addrs []fieldAddr
 	// bind is the Bind that made the group, shared with the groups of its
 	// sections, and at the section of bind that the group reads, or nil
 	// for the struct given to Bind (see Section).
@@ -245,11 +243,9 @@ func Skip[F any](ptr *F) GroupField {
 // section's usage tag is its heading in the help (see
 // [Set.PrintDefaults]). A struct that reads itself, by implementing
 // [encoding.TextUnmarshaler] or a YAML unmarshaler (as [time.Time] does),
-// a [Redacted], and a struct copied whole, by a function of [WithClone]
-// or a Clone method (see "Reading values" in the package docs), are not
-// sections; neither are maps, slices, arrays, interfaces and other
-// pointers. A section given with [Field] is one var, and one given with
-// [Skip] keeps its value in def.
+// and a [Redacted] are not sections; neither are maps, slices, arrays,
+// interfaces and other pointers. A section given with [Field] is one var,
+// and one given with [Skip] keeps its value in def.
 //
 // Any other field is a setting if it is given with Field, or if it has a
 // usage tag, such as `usage:"query timeout"`, and is not given with Skip.
@@ -306,8 +302,7 @@ func (s *Set) Bind[T any](prefix string, def *T, fields ...GroupField) *Group[T]
 		panic(fmt.Sprintf("midflight: Bind: invalid key prefix %q", prefix))
 	}
 	call := fmt.Sprintf("Bind(%q)", prefix)
-	s.checkClone(call, t) // the struct, all its fields included
-	g := &Group[T]{set: s, prefix: prefix, clone: cloneFunc[T](s.funcs)}
+	g := &Group[T]{set: s, prefix: prefix, clone: cloneFunc[T]()}
 	g.def = g.copy(*def)
 	// Check every field before defining any var.
 	b := &binder{s: s, call: call, fields: fields, given: make(map[fieldID][]int, len(fields)), found: make([]string, len(fields)),
@@ -347,9 +342,6 @@ func (s *Set) Bind[T any](prefix string, def *T, fields ...GroupField) *Group[T]
 		d, read := f.field.bind(s, f.section, f.key, f.usage)
 		defs[i] = d
 		g.fields[i] = boundField{holder: f.holder, index: f.index, v: d.e, read: read, tagged: f.tagged}
-		if c := d.e.common(); c.secret && g.secret == nil {
-			g.secret = c
-		}
 	}
 	g.ptrs, g.addrs = b.ptrs, b.addrs
 	g.sectionDefaults()
@@ -361,12 +353,10 @@ func (s *Set) Bind[T any](prefix string, def *T, fields ...GroupField) *Group[T]
 			arena = append(arena, reflect.StructField{Name: fmt.Sprintf("S%d", i+1), Type: p.typ})
 		}
 		g.arena = reflect.StructOf(arena)
-		if _, ok := s.funcs.orNone().clones[t]; !ok {
-			g.tree = newTreeCopy(s.funcs.orNone(), t, g.arena, g.ptrs, b.plains)
-			g.clone = g.copyTree
-		}
+		g.tree = newTreeCopy(t, g.arena, g.ptrs, b.plains)
+		g.clone = g.copyTree
 	}
-	g.name = loadName(prefix, slices.Collect(maps.Keys(keys)))
+	g.name = groupName(prefix, slices.Collect(maps.Keys(keys)))
 	if prefix != "" {
 		b.sections = append([]helpSection{{key: prefix}}, b.sections...)
 	}
@@ -452,7 +442,7 @@ func (b *binder) walk(v reflect.Value, holder int, index []int, key, path string
 			continue
 		}
 		name, opts, _ := strings.Cut(sf.Tag.Get("yaml"), ",")
-		section := b.isSection(sf.Type)
+		section := isSection(sf.Type)
 		inline := section && (sf.Anonymous && name == "" || hasTagOption(opts, "inline"))
 		switch {
 		case !sf.IsExported():
@@ -571,20 +561,12 @@ func (b *binder) key(sf reflect.StructField, section, fpath string) string {
 
 // isSection reports whether a field of type t is a section of Bind: a
 // struct or a pointer to one, unless the struct reads itself (see
-// hasMethods), as time.Time does, is a Redacted (see plainType), or is
-// copied whole, by a function of WithClone or, as *tls.Config, by a
-// Clone method that copies its unexported fields (see cloneHazard).
-func (b *binder) isSection(t reflect.Type) bool {
+// hasMethods), as time.Time does, or is a Redacted (see plainType).
+func isSection(t reflect.Type) bool {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	if t.Kind() != reflect.Struct || hasMethods(t) || plainType(t) != t {
-		return false
-	}
-	p := reflect.PointerTo(t)
-	_, clone := b.s.funcs.orNone().clones[t]
-	_, pclone := b.s.funcs.orNone().clones[p]
-	return !clone && !pclone && !cloneHazard(t) && !cloneHazard(p)
+	return t.Kind() == reflect.Struct && !hasMethods(t) && plainType(t) == t
 }
 
 // hasTagOption reports whether opts, the options of a struct tag after
@@ -651,19 +633,14 @@ func (g *Group[T]) copyTree(v T) T {
 
 // Load returns the current values of the group's vars as a T, read from
 // one [Snapshot]. Its slices, maps and pointers, those of its sections
-// included, are copies that the caller may modify. A check of the Set
-// must not call Load: the call makes the update fail (see "Checks" in the
-// package docs). Before Init, Load returns the defaults (see "Before
-// Init").
+// included, are copies that the caller may modify, except those of
+// unexported fields and fields tagged yaml:"-" (see "Reading values" in
+// the package docs). In a check of the Set,
+// Load reads the running values, not those of the update (see "Checks"
+// in the package docs). Before Init, Load returns the defaults (see
+// "Before Init").
 func (g *Group[T]) Load() T {
-	check := false // the call is made by a check of the Set
-	if r := g.set.checking.Load(); r != nil {
-		check = r.load(g.name, g.secret)
-	}
 	s := g.set.Snapshot()
-	if s.early && !check {
-		g.readBefore()
-	}
 	if b := g.built.Load(); b != nil && b.snap == s { // In, inlined
 		return g.copy(*b.value.(*T))
 	}
@@ -694,16 +671,15 @@ func (g *Group[T]) Check(fn func(T) error) {
 	if name == "" {
 		name = g.name
 	}
-	g.set.addCheck("Group.Check", setCheck{name: name, given: true, fn: func(snap *Snapshot) error {
+	g.set.addCheck("Group.Check", setCheck{name: name, fn: func(snap *Snapshot) error {
 		return fn(g.In(snap))
 	}})
 }
 
-// loadName returns how errors name the group of the given prefix and the
-// keys of its vars: the error of a check of the Set that calls Load, and
-// those of Check if the group has no prefix. Without a prefix, it names
-// the top-level keys and sections of the group, not every key in them.
-func loadName(prefix string, keys []string) string {
+// groupName returns how the errors of Check name the group of the given
+// prefix and the keys of its vars. Without a prefix, it names the
+// top-level keys and sections of the group, not every key in them.
+func groupName(prefix string, keys []string) string {
 	if prefix != "" {
 		return fmt.Sprintf("the group %s", prefix)
 	}
@@ -727,23 +703,7 @@ func (g *Group[T]) In(s *Snapshot) T {
 	} else {
 		v = g.build(s)
 	}
-	if s.early && !g.set.runsCheck() {
-		g.readBefore()
-	}
 	return g.copy(*v)
-}
-
-// readBefore records the reads of g's vars in a snapshot taken before the
-// first successful read of the sources as reads before it (see
-// Var.readEarly), except for vars whose sources have been read since.
-// Load and In call it for every such read, reads of the kept struct
-// included, but never from a check of the Set (see Set.runsCheck).
-func (g *Group[T]) readBefore() {
-	for _, f := range g.fields {
-		if r := f.v.readBefore(); !r.Load() && f.v.head(f.v.state()).early {
-			r.Store(true) // once: a store on each read would make readers write a shared line
-		}
-	}
 }
 
 // build returns the struct of g in the snapshot s, which In copies. For
@@ -809,9 +769,9 @@ type treeField struct {
 
 // newTreeCopy returns the treeCopy of a group of the struct type t, with
 // the arena type arena, the pointer sections ptrs and the other sections
-// plains, for the copies of r. The fields of plains are copied one by
-// one, so that a pointer section in one is not copied twice.
-func newTreeCopy(r *valueFuncs, t, arena reflect.Type, ptrs []ptrSection, plains []sectionAt) *treeCopy {
+// plains. The fields of plains are copied one by one, so that a pointer
+// section in one is not copied twice.
+func newTreeCopy(t, arena reflect.Type, ptrs []ptrSection, plains []sectionAt) *treeCopy {
 	tc := &treeCopy{arena: arena, ptrs: ptrs, fields: make([][]treeField, 1+len(ptrs))}
 	visited := map[reflect.Type]bool{}
 	var add func(holder int, t reflect.Type, index []int)
@@ -822,12 +782,12 @@ func newTreeCopy(r *valueFuncs, t, arena reflect.Type, ptrs []ptrSection, plains
 			switch {
 			case slices.ContainsFunc(plains, is):
 				add(holder, sf.Type, at)
-			case !sf.IsExported() || slices.ContainsFunc(ptrs, func(p ptrSection) bool { return is(sectionAt{p.holder, p.index}) }):
+			case !copiedField(sf) || slices.ContainsFunc(ptrs, func(p ptrSection) bool { return is(sectionAt{p.holder, p.index}) }):
 			default:
-				if fn := r.copyFuncOf(sf.Type); fn != nil {
+				if fn := copyFuncOf(sf.Type); fn != nil {
 					f := treeField{index: at, fieldCopy: fieldCopy{fn: fn}}
 					if canBeNil(sf.Type) {
-						f.nilable, f.flat = true, sf.Type.Kind() == reflect.Slice && r.isFlat(sf.Type)
+						f.nilable, f.flat = true, sf.Type.Kind() == reflect.Slice && isFlat(sf.Type)
 					}
 					tc.fields[holder] = append(tc.fields[holder], f)
 					tc.pointers = tc.pointers || !f.flat && hasPointers(sf.Type, visited)
@@ -992,11 +952,10 @@ func (g *Group[T]) whole() string {
 // (that of the struct that holds it, for an inlined section). It has
 // every method of a Group, Section included. Its reads cost what the
 // section holds, not what g holds. Its [Group.Check] reads only the
-// section, so an update skips it unless a var of the section changes, and
-// its errors start with the key of the section, name only the vars of the
-// section, and are replaced only if a field of the section is secret. Use
-// it for the rules of one section, and [Set.Check] with [Ref.In] for rules
-// across sections (see "Checks" in the package docs).
+// section, so its errors start with the key of the section, name only the
+// vars of the section, and are replaced only if a field of the section is
+// secret. Use it for the rules of one section, and [Set.Check] with
+// [Ref.In] for rules across sections (see "Checks" in the package docs).
 //
 // Section returns the same Group for a section on every call, also
 // through the group of another section. It may be called after Init; the
@@ -1042,7 +1001,7 @@ func sectionGroup[S any](s *Set, b *binding, sec *sectionAddr) *Group[S] {
 	if g, ok := sec.group.Load().(*Group[S]); ok {
 		return g
 	}
-	g := &Group[S]{set: s, prefix: sec.key, clone: cloneFunc[S](s.funcs), bind: b, at: sec}
+	g := &Group[S]{set: s, prefix: sec.key, clone: cloneFunc[S](), bind: b, at: sec}
 	holder := b.def
 	if sec.holder > 0 {
 		holder = b.ptrs[sec.holder-1].def
@@ -1066,11 +1025,7 @@ func sectionGroup[S any](s *Set, b *binding, sec *sectionAddr) *Group[S] {
 		}
 		fields[i] = len(g.fields)
 		g.fields = append(g.fields, boundField{holder: h, index: at, v: f.v, read: f.read, tagged: f.tagged})
-		c := f.v.common()
-		keys = append(keys, c.key)
-		if c.secret && g.secret == nil {
-			g.secret = c
-		}
+		keys = append(keys, f.v.common().key)
 	}
 	for _, a := range b.addrs {
 		if h, at, ok := rebase(holders, sec, a.holder, a.index); ok {
@@ -1094,10 +1049,10 @@ func sectionGroup[S any](s *Set, b *binding, sec *sectionAddr) *Group[S] {
 			arena = append(arena, reflect.StructField{Name: fmt.Sprintf("S%d", i+1), Type: p.typ})
 		}
 		g.arena = reflect.StructOf(arena)
-		g.tree = newTreeCopy(s.funcs.orNone(), t, g.arena, g.ptrs, plains)
+		g.tree = newTreeCopy(t, g.arena, g.ptrs, plains)
 		g.clone = g.copyTree
 	}
-	g.name = loadName(sec.key, keys)
+	g.name = groupName(sec.key, keys)
 	if !sec.group.CompareAndSwap(nil, g) { // made by another call meanwhile
 		return sec.group.Load().(*Group[S])
 	}
@@ -1183,8 +1138,7 @@ type Ref[F any] struct {
 }
 
 // Load returns the current value of the field's var, as [Var.Load] does.
-// A Set check must read with [Ref.In]: a call of Load from a check of the
-// Set of the var makes the update fail.
+// A Set check reads the values of its update with [Ref.In].
 func (r Ref[F]) Load() F {
 	if r.tag == nil {
 		return r.v.Load()

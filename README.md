@@ -5,7 +5,7 @@ Midflight
 
 Midflight is a configuration library for Go. You define each setting once, as a typed value with a key, a default and a description, and Midflight reads it from YAML files, environment variables and command-line flags. Settings can change while the program runs: edit a file, send a signal, or override a value from your own admin endpoint, and the program picks up the new value without a restart.
 
-Every change is validated before it's applied, and is applied as a whole or not at all. A bad value or a typo pushed to a config file can't break a running service: it keeps its last good values and reports what's wrong.
+Every change is validated before it's applied, and is applied as a whole or not at all. A bad value or a typo pushed to a config file is refused: the running service keeps its last good values and reports what's wrong.
 
 Midflight was created and is maintained by Chris Molozian ([@novabyte](https://github.com/novabyte)) and contributors.
 
@@ -180,7 +180,7 @@ cfg.Check(func(s *midflight.Snapshot) error {
 })
 ```
 
-A check of the `Set` must read with `In(s)`, never `Load`, which returns the running values instead of those of the update. A check that calls `Load` on a setting of its `Set` fails the update, at startup and on every later run, with an error that names the setting and never shows its value; a method of a config struct gets the values and can't make that mistake. An update runs only the checks that read a value it changes, so checks must be deterministic and read values only with `In`.
+A check of the `Set` must read with `In(s)`, not `Load`, which returns the running values instead of those of the update; a method of a config struct gets the values and can't make that mistake. Every check runs on every update.
 
 If an update fails a check it changes nothing, and the error says where the bad value came from. The error of a check of the `Set` has no name of its own, so its message says what it checks; the errors of `Group.Check` start with the key of the group or section:
 
@@ -259,7 +259,7 @@ To read one field, `searchCfg.Ref(&def.Retry.Backoff)` returns a typed handle wi
 ### Operations
 
 * **Health checks** - `Status` reports whether the config loaded, whether the last reload failed and since when, and which settings are waiting for a restart.
-* **Metrics** - `WithMetricsHooks` reports reads, changes, rejected updates and recovered panics through plain functions, so any metrics library can count them.
+* **Metrics** - `WithMetricsHooks` reports reads, changes, rejected updates and folded updates through plain functions, so any metrics library can count them. `Status().Pending` is a gauge of the updates waiting to be delivered.
 * **Logs** - With `WithLogger`, a `Set` logs what it loaded, each change with its source, and each problem. Without a logger, it sends its warnings and errors to `slog.Default()`, and `WithLogger(slog.New(slog.DiscardHandler))` silences it. A program that builds its logger from its config swaps it in with `SetLogger` after `Init`, even while changes are being delivered.
 * **Secrets** - A setting marked `Secret` is redacted in logs, errors, help text and flags, and `EnvFile` reads it from a file such as a Docker or Kubernetes secret.
 * **Redacted values** - A field of type `Redacted[T]` is a secret setting that also prints, logs and encodes to JSON as `[redacted]`, so a program can log its whole config struct; `Reveal` returns the value.

@@ -34,10 +34,10 @@ var (
 	ErrByteLimit = errors.New("exceeded byte limit")
 
 	// ErrAliasLimit indicates that expanding aliases while decoding (see
-	// [ExpandAliases]) produced too many tokens and too much text, as a
-	// "billion laughs" input does. The expansion exceeded either a budget
-	// relative to the size of the input or, in a document, the byte limit
-	// of [WithAliasLimit].
+	// [ExpandAliases]) produced too many tokens or too much text, as a
+	// "billion laughs" input does. The expansion exceeded a budget relative
+	// to the size of the input or, in a document, the cap of 1<<20
+	// (1,048,576) replayed tokens or the byte limit of [WithAliasLimit].
 	ErrAliasLimit = errors.New("alias expansion exceeds the limit")
 )
 

@@ -120,9 +120,9 @@ func (fx *foldSet) warnings() int {
 // MetricsHooks.Changed and OnOverride then get each var's latest change or
 // operation (calls grouped by origin, in the order of their latest
 // updates) and observers the final values; Folded counts the folded
-// updates, one warning is logged per episode, Sync returns once they are
-// delivered and QueueDepth ends at 0. The queue used to grow by one
-// notification per update for as long as the observer was stuck.
+// updates, one warning is logged per episode, Status.Pending counts every
+// update, and Sync returns once they are delivered. The queue used to grow
+// by one notification per update for as long as the observer was stuck.
 func TestFold(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -158,13 +158,13 @@ func TestFold(t *testing.T) {
 			t.Errorf("queued %d notifications, the fold of %d updates of %d vars, want 1, 56 and 4", n, updates, vars)
 		}
 		fx.r.mu.Lock()
-		folded, depth := slices.Clone(fx.r.folded), fx.r.depths[len(fx.r.depths)-1]
+		folded := slices.Clone(fx.r.folded)
 		fx.r.mu.Unlock()
 		if want := append([]int{5}, slices.Repeat([]int{1}, 51)...); !slices.Equal(folded, want) {
 			t.Errorf("Folded got %v, want %v", folded, want)
 		}
-		if depth != 57 {
-			t.Errorf("QueueDepth last got %d, want 57", depth)
+		if n := s.Status().Pending; n != 57 {
+			t.Errorf("Status().Pending = %d, want 57", n)
 		}
 		if n := fx.warnings(); n != 1 {
 			t.Errorf("%d warnings logged, want 1:\n%s", n, fx.logs.String())
@@ -187,10 +187,10 @@ func TestFold(t *testing.T) {
 		if want := []string{"a=override", "a=default", "c=override", "b=override", "token=override"}; !slices.Equal(fx.r.changed, want) {
 			t.Errorf("Changed got %q, want %q", fx.r.changed, want)
 		}
-		if last := fx.r.depths[len(fx.r.depths)-1]; last != 0 {
-			t.Errorf("QueueDepth last got %d, want 0", last)
-		}
 		fx.r.mu.Unlock()
+		if n := s.Status().Pending; n != 0 {
+			t.Errorf("Status().Pending = %d after delivery, want 0", n)
+		}
 		want := map[string][]int{"a": {0, 1, 0}, "b": {0, 57}, "c": {0, 7}}
 		for key, values := range want {
 			if !slices.Equal(fx.got[key], values) {
@@ -223,6 +223,87 @@ func TestFold(t *testing.T) {
 			t.Errorf("observer of c got %v, want %d last", got, 200+limit)
 		}
 	})
+}
+
+// TestFoldManyVars checks that updates of many vars fold once the changes
+// that wait reach the limit of changes, while far fewer updates wait than
+// the limit of updates, and that the changes of a fold are not counted, so
+// the count stops growing. Delivery then gives each observer the latest
+// value. Before, only the number of waiting updates started folding, so
+// 1000 updates of 2000 vars each held 332 MB behind a stuck observer.
+func TestFoldManyVars(t *testing.T) {
+	t.Parallel()
+	const vars, limit = 10, 15 // the second update of all vars reaches the limit
+	var logs syncBuffer
+	var r recorder
+	s := New(WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()), withMaxQueueChanges(limit))
+	block := s.Define("block", 0, "", Dynamic())
+	list := make([]*Var[int], vars)
+	for i := range list {
+		list[i] = s.Define("v"+strconv.Itoa(i), 0, "", Dynamic())
+	}
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	block.Observe(context.Background(), func(c Change[int]) {
+		if c.Value == 1 {
+			close(entered)
+			<-release
+		}
+	})
+	got := make([][]int, vars) // of the observers of list, read once delivered
+	for i, v := range list {
+		v.Observe(context.Background(), func(c Change[int]) { got[i] = append(got[i], c.Value) })
+	}
+	if err := block.Override(t.Context(), 1, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	<-entered // the observer of block holds the delivery goroutine
+	updateAll := func(n int) {
+		t.Helper()
+		if err := s.Update(t.Context(), "admin", func(tx *Tx) error {
+			for _, v := range list {
+				tx.Override(v, n)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queued := func() (notifications, changes int, fold *fold) {
+		s.queueMu.Lock()
+		defer s.queueMu.Unlock()
+		return len(s.queue) - s.head, s.waitingChanges, s.fold
+	}
+	updateAll(1)
+	updateAll(2)
+	if n, changes, f := queued(); n != 2 || changes != 2*vars || f != nil {
+		t.Fatalf("%d notifications of %d changes wait, fold %v; want 2 of %d, none", n, changes, f, 2*vars)
+	}
+	updateAll(3) // folds the two that wait and itself
+	updateAll(4) // merges into the fold
+	if n, changes, f := queued(); n != 1 || changes != 0 || f == nil || f.updates != 4 || len(f.vars) != vars {
+		t.Errorf("%d notifications of %d changes wait, fold %v; want the fold of 4 updates of %d vars, no change counted", n, changes, f != nil, vars)
+	}
+	r.mu.Lock()
+	if want := []int{3, 1}; !slices.Equal(r.folded, want) {
+		t.Errorf("Folded got %v, want %v", r.folded, want)
+	}
+	r.mu.Unlock()
+	if want := `level=WARN msg="midflight: updates folded, delivery is behind" updates=3 waiting=4`; !strings.Contains(logs.String(), want) {
+		t.Errorf("no record %s in\n%s", want, logs.String())
+	}
+	close(release)
+	syncSet(t, s)
+	for i := range list {
+		if want := []int{0, 4}; !slices.Equal(got[i], want) {
+			t.Errorf("observer of v%d got %v, want %v", i, got[i], want)
+		}
+	}
+	if n, changes, f := queued(); n != 0 || changes != 0 || f != nil {
+		t.Errorf("after delivery, %d notifications of %d changes wait, fold %v; want none", n, changes, f)
+	}
 }
 
 // TestFoldBelowLimit checks that updates waiting behind a stuck observer
@@ -318,9 +399,10 @@ func TestFoldInitAlone(t *testing.T) {
 }
 
 // TestFoldStartupAtHead checks that enqueue keeps the startup notification
-// out of a fold while it waits at the head of the queue. drain then
-// delivers it alone and the fold after it, counting every folded update
-// as delivered.
+// out of a fold while it waits at the head of the queue, and reports what
+// each enqueue folded: the updates of a new fold, with the warning of the
+// episode, then 1. drain then delivers the startup notification alone and
+// the fold after it, counting every folded update as delivered.
 func TestFoldStartupAtHead(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard), withMaxQueue(2))
@@ -334,19 +416,23 @@ func TestFoldStartupAtHead(t *testing.T) {
 	s.queueMu.Lock()
 	s.draining = true // enqueue starts no goroutine, so the test drains
 	s.queueMu.Unlock()
+	var reports []foldReport
 	s.enqueue(change(a), nil, true)
 	for range 3 {
-		s.enqueue(change(b), nil, false)
+		_, r := s.enqueue(change(b), nil, false)
+		reports = append(reports, r)
 	}
-	if seq := s.enqueue(change(a), nil, false); seq != 5 {
+	seq, r := s.enqueue(change(a), nil, false)
+	if seq != 5 {
 		t.Errorf("enqueue returned %d, want 5", seq)
+	}
+	reports = append(reports, r)
+	if want := []foldReport{{}, {}, {updates: 3, warn: true, pending: 4}, {updates: 1}}; !slices.Equal(reports, want) {
+		t.Errorf("enqueue reported %+v, want %+v", reports, want)
 	}
 	s.queueMu.Lock()
 	if len(s.queue) != 2 || !s.queue[0].startup || s.queue[1].fold == nil || s.queue[1].fold.updates != 4 || s.fold != s.queue[1].fold {
 		t.Errorf("queue %+v, want startup then a fold of 4 updates", s.queue)
-	}
-	if s.folded != 4 || !s.warnFold {
-		t.Errorf("%d updates folded, warning %v; want 4 and true", s.folded, s.warnFold)
 	}
 	s.queueMu.Unlock()
 	s.drain()

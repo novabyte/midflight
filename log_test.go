@@ -293,15 +293,14 @@ level=WARN msg="midflight: unknown environment variable, ignored" var=UE_TYPO
 	}
 }
 
-// TestPanicLogs checks the Error records of panics: one for an observer
-// after Init, with its key, origin and stack, and one per problem of an
-// updater's reload that a check made fail, with the stack.
+// TestPanicLogs checks the Error record of the panic of an observer
+// after Init, with its key, origin and stack.
 func TestPanicLogs(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
 	path := writeFile(t, "a: 1\n")
 	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
-	a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
+	a := s.Define("a", 0, "", Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -318,19 +317,12 @@ func TestPanicLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncSet(t, s)
-	replaceFile(t, path, "a: 13\n")
-	_, err := s.reloadAs(t.Context(), TriggerSignal)
-	s.logReloadFailure("signal", err)
-	for _, want := range []string{
-		`level=ERROR msg="midflight: observer panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: observer bug" stack="goroutine `,
-		`level=ERROR msg="midflight: reload failed, values unchanged" updater=signal key=a origin=` + path + `:1:4 err=` + strconv.Quote("midflight: "+path+":1:4: a: panic: check bug") + ` stack="goroutine `,
-	} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("no record %s in\n%s", want, logs.String())
-		}
+	want := `level=ERROR msg="midflight: observer panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: observer bug" stack="goroutine `
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("no record %s in\n%s", want, logs.String())
 	}
-	if n := strings.Count(logs.String(), "level=ERROR"); n != 2 {
-		t.Errorf("%d Error records, want 2:\n%s", n, logs.String())
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
+		t.Errorf("%d Error records, want 1:\n%s", n, logs.String())
 	}
 }
 
@@ -349,19 +341,21 @@ func (p *marshalBug) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// TestMarshalPanics checks that a marshaler panic while formatting a value
-// for update logs (a change, a hidden value, a value pending a restart) is
-// recovered: the update succeeds, the record shows a placeholder, and the
-// panic is logged at Error with its stack and reported to Panicked. Reads
-// that format the value (String, Info.Text, Set.All, the flag's String,
-// PrintDefaults) and Define for a flag's default let it reach the caller.
+// TestMarshalPanics checks that the values of the log records of an
+// update (a change, a hidden value, a value pending a restart) are
+// formatted by the handler, through a slog.LogValuer, so that slog
+// recovers the panic of a marshaler and the record shows its text of the
+// panic. The update succeeds, and nothing is logged at Error. Before,
+// the Set recovered the panic itself, showed "[marshaler panicked]" and
+// logged the panic. Reads that format the value (String, Info.Text,
+// Set.All, the flag's String, PrintDefaults) and Define for a flag's
+// default let the panic reach the caller.
 func TestMarshalPanics(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
 	flags := newFlags()
 	path := writeFile(t, "a: ok\nb: ok\nc: ok\n")
-	s := New(WithFiles(path), WithFlags(flags), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithFiles(path), WithFlags(flags), WithLogger(textLogger(&logs, false)))
 	a := s.Define("a", marshalBug(""), "", Dynamic())
 	b := s.Define("b", marshalBug(""), "", Dynamic())
 	c := s.Define("c", marshalBug(""), "")
@@ -388,21 +382,18 @@ func TestMarshalPanics(t *testing.T) {
 	if got := c.Info(); !got.RestartRequired {
 		t.Errorf("c: no restart required: %+v", got)
 	}
-	r.wantPanics(t, "a/marshal", "b/marshal", "c/marshal")
+	const panicked = `value="LogValue panicked\ncalled from github.com/novabyte/midflight.marshalBug.MarshalText (`
 	for _, want := range []string{
-		`level=INFO msg="midflight: value changed" key=a value="[marshaler panicked]" source=override origin=admin` + "\n",
-		`level=ERROR msg="midflight: marshaler panicked, values applied" key=a origin=admin err="midflight: admin: a: panic: marshal bug" stack="goroutine `,
-		`level=INFO msg="midflight: hidden value changed" key=b value="[marshaler panicked]" source=file origin=` + path + `:2:4 hidden_by=override hidden_by_origin=admin` + "\n",
-		`level=ERROR msg="midflight: marshaler panicked, values applied" key=b origin=` + path + `:2:4 err=`,
-		`level=WARN msg="midflight: value changed, restart required" key=c value="[marshaler panicked]" source=file origin=` + path + `:3:4` + "\n",
-		`level=ERROR msg="midflight: marshaler panicked, values applied" key=c origin=` + path + `:3:4 err=`,
+		`level=INFO msg="midflight: value changed" key=a ` + panicked,
+		`level=INFO msg="midflight: hidden value changed" key=b ` + panicked,
+		`level=WARN msg="midflight: value changed, restart required" key=c ` + panicked,
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("no record %s in\n%s", want, logs.String())
 		}
 	}
-	if n := strings.Count(logs.String(), "level=ERROR"); n != 3 {
-		t.Errorf("%d Error records, want 3:\n%s", n, logs.String())
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("Error records:\n%s", logs.String())
 	}
 
 	wantPanicMsg(t, "marshal bug", func() { _ = a.String() })

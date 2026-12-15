@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 	"time"
 )
@@ -432,8 +433,8 @@ func TestWatchRetriesSetCheck(t *testing.T) {
 }
 
 // TestWatchPanics checks that an observer panic during a Watch reload is
-// logged with its stack and reported, while the values apply and the status
-// stays OK. A check panic makes the reload fail like an invalid value.
+// logged with its stack, while the values apply, the status stays OK and
+// the observer keeps receiving changes.
 func TestWatchPanics(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -441,7 +442,7 @@ func TestWatchPanics(t *testing.T) {
 		var r recorder
 		path := writeFile(t, "a: 1\n")
 		s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
-		a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
+		a := s.Define("a", 0, "", Dynamic())
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -463,57 +464,143 @@ func TestWatchPanics(t *testing.T) {
 			strings.Contains(logs.String(), "values unchanged") {
 			t.Errorf("logs:\n%s", logs.String())
 		}
-		if got := r.triggers(); !slices.Equal(got, []string{"init", "watch"}) {
-			t.Errorf("reads %q", got)
-		}
-
-		replaceFile(t, path, "a: 13\n")
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		wantValue(t, a, 2, SourceFile)
-		wantPanic(t, s.Status().Err, "check bug", "a", path+":1:4")
-		if !strings.Contains(logs.String(), `msg="midflight: reload failed, values unchanged" updater=watch key=a origin=`+path+`:1:4 err=`+strconv.Quote("midflight: "+path+":1:4: a: panic: check bug")+` stack="goroutine `) {
-			t.Errorf("logs:\n%s", logs.String())
-		}
 
 		replaceFile(t, path, "a: 3\n")
-		time.Sleep(2 * time.Second)
+		time.Sleep(2500 * time.Millisecond)
 		synctest.Wait()
 		wantValue(t, a, 3, SourceFile)
-		if st := s.Status(); !st.OK() {
-			t.Errorf("status after a good reload %+v", st)
-		}
 		if want := []int{1, 2, 3}; !slices.Equal(got, want) {
 			t.Errorf("observer got %v, want %v", got, want)
 		}
-		r.wantPanics(t, "a/observer", "a/check")
-		if got := r.triggers(); !slices.Equal(got, []string{"init", "watch", "watch failed", "watch"}) {
+		if got := r.triggers(); !slices.Equal(got, []string{"init", "watch", "watch"}) {
 			t.Errorf("reads %q", got)
 		}
 	})
 }
 
-// TestUpdaterPanics checks that a program's Updater gets the panic of a
-// check as the error of its change, and goes on.
-func TestUpdaterPanics(t *testing.T) {
+// TestWatchRecoversReloadPanics checks that Watch recovers the panic of a
+// var check, a Set check or an unmarshaler that its reload calls: the
+// reload fails and applies nothing, Status and MetricsHooks.Read get the
+// *PanicError without its value and stack, one Error record shows both,
+// no lock is left held, Watch reads the files again at each poll, and a
+// later good edit applies. Before, the panic ended the program.
+func TestWatchRecoversReloadPanics(t *testing.T) {
 	t.Parallel()
-	s := New(WithLogger(discard))
-	a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct{ name, content, want string }{
+		{"var check", "a: 13\nb: y\n", "check bug"},
+		{"Set check", "a: 12\nb: y\n", "set check bug"},
+		{"unmarshaler", "a: 2\nb: boom\n", "unmarshal bug"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				mtime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				fsys := &lockedFS{files: fstest.MapFS{"c.yaml": {Data: []byte("a: 1\nb: x\n"), ModTime: mtime}}}
+				var logs syncBuffer
+				var r recorder
+				s := New(WithFS(fsys), WithFiles("c.yaml"), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+				a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
+				b := s.Define("b", panicText("d"), "", Dynamic())
+				s.Check(func(snap *Snapshot) error {
+					if a.In(snap) == 12 {
+						panic("set check bug")
+					}
+					return nil
+				})
+				if err := s.Init(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				snap := s.Snapshot()
+				runSet(t, s, Watch(time.Second))
+				fsys.set("c.yaml", &fstest.MapFile{Data: []byte(tt.content), ModTime: mtime.Add(time.Minute)})
+				time.Sleep(2500 * time.Millisecond) // changed in place: read at the second poll
+				synctest.Wait()
+
+				if s.Snapshot() != snap {
+					t.Error("the Snapshot changed")
+				}
+				wantValue(t, a, 1, SourceFile)
+				wantValue(t, b, "x", SourceFile)
+				for name, mu := range map[string]updateLock{"readMu": s.readMu, "updateMu": s.updateMu} {
+					if !mu.TryLock() {
+						t.Errorf("%s left locked", name)
+						continue
+					}
+					mu.Unlock()
+				}
+				st := s.Status()
+				wantHiddenPanic(t, st.Err, tt.want)
+				if st.FailingSince.IsZero() {
+					t.Errorf("status %+v", st)
+				}
+				r.mu.Lock()
+				last := r.reads[len(r.reads)-1]
+				r.mu.Unlock()
+				if last.trigger != TriggerWatch {
+					t.Errorf("last read %+v", last)
+				}
+				wantHiddenPanic(t, last.err, tt.want)
+
+				// The versions of the files are not recorded, so the next poll
+				// reads them again, and logs nothing new.
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if got := r.triggers(); !slices.Equal(got, []string{"init", "watch failed", "watch failed"}) {
+					t.Errorf("reads %q", got)
+				}
+				record := `level=ERROR msg="midflight: reload failed, values unchanged" updater=watch err="midflight: panic: ` + tt.want + `" stack="goroutine `
+				if strings.Count(logs.String(), record) != 1 || strings.Count(logs.String(), "level=ERROR") != 1 {
+					t.Errorf("logs:\n%s", logs.String())
+				}
+
+				fsys.set("c.yaml", &fstest.MapFile{Data: []byte("a: 3\nb: z\n"), ModTime: mtime.Add(2 * time.Minute)})
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				wantValue(t, a, 3, SourceFile)
+				wantValue(t, b, "z", SourceFile)
+				if st := s.Status(); !st.OK() {
+					t.Errorf("status after a good edit %+v", st)
+				}
+			})
+		})
 	}
-	var errs []error
-	err := s.Run(context.Background(), func(_ context.Context, s *Set) error {
-		errs = append(errs, a.Override(context.Background(), 13, "updater"), patch(s, "a", "13", "updater"), a.Override(context.Background(), 2, "updater"))
-		return errors.New("done")
+}
+
+// TestWatchRecoversHookPanics checks that Watch recovers the panic of a
+// MetricsHooks function that it calls once the values of a reload are
+// applied, here Read: the values stay applied, the status stays OK, each
+// panic is logged at Error with its stack, and Watch keeps polling.
+func TestWatchRecoversHookPanics(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var logs syncBuffer
+		path := writeFile(t, "a: 1\n")
+		s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(MetricsHooks{
+			Read: func(trigger Trigger, _ time.Duration, _ int, _ error) {
+				if trigger == TriggerWatch {
+					panic("read hook bug")
+				}
+			},
+		}))
+		a := s.Define("a", 0, "", Dynamic())
+		if err := s.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runSet(t, s, Watch(time.Second))
+		for i, v := range []int{2, 3} {
+			replaceFile(t, path, "a: "+strconv.Itoa(v)+"\n")
+			time.Sleep(2500 * time.Millisecond)
+			synctest.Wait()
+			wantValue(t, a, v, SourceFile)
+			if st := s.Status(); !st.OK() {
+				t.Errorf("status %+v", st)
+			}
+			record := `level=ERROR msg="midflight: updater panicked" updater=watch err="panic: read hook bug" stack="goroutine `
+			if strings.Count(logs.String(), record) != i+1 || strings.Contains(logs.String(), "values unchanged") {
+				t.Errorf("logs:\n%s", logs.String())
+			}
+		}
 	})
-	wantError(t, err, "done")
-	wantPanic(t, errs[0], "check bug", "a", "updater")
-	wantPanic(t, errs[1], "check bug", "a", "updater")
-	if errs[2] != nil {
-		t.Errorf("a good override failed: %v", errs[2])
-	}
-	wantValue(t, a, 2, SourceOverride)
 }
 
 // TestWatchOtherFileUnreadable checks that a change is applied once another

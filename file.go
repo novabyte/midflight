@@ -102,7 +102,8 @@ func WithFilesFlag(name string) Option {
 // mode as a file changed in place.
 //
 // A nil fsys is the operating system. fsys must be safe for concurrent
-// use, and a panic in it is not recovered.
+// use, and a panic in it is handled as one of a check (see "Errors and
+// panics" in the package docs).
 func WithFS(fsys fs.FS) Option { return Option{func(o *options) { o.fsys = fsys }} }
 
 // filesFlagUsage returns the usage of the flag of WithFilesFlag, before
@@ -181,215 +182,122 @@ func (s *Set) Files() []File {
 // optional file. Watch compares info to find changes and replacements (see
 // sameVersion and sameIdentity).
 //
-// A file that is not regular, such as a pipe, is read once (see
-// readOnce): once it is open, once is set, and data and readErr hold what
-// its only read gives, its content or its error, which every later read
-// gives instead of reading the file again; Watch no longer polls it.
-// pending holds the read that a first read of the sources left once its
-// context was done, which may be of such a file, so that the next read
-// waits for it rather than open the file again (see readFile).
+// A named pipe or a character device is read once (see readOnce): once it
+// is open, once is set, and data and readErr hold what its only read
+// gives, its content or its error, which every later read gives instead
+// of reading the file again; Watch does not poll it.
 type fileState struct {
 	File
 	info    os.FileInfo
 	once    bool
 	data    []byte
 	readErr error
-	pending *fileRead
 }
 
 // readFile reads the file of state, of at most limit bytes (any size if
 // limit <= 0), in fsys if not nil, and records the version read in
 // state.info. It reads a regular file, or, if pipes, a file that is read
-// once (see readOnce), whose outcome it records in state too. It fails if
-// a regular file changes while being read. A missing optional file gives
-// no data. A file that has been read once gives the same data, or the same
-// error, again, without reading it.
+// once (see readOnce), whose outcome it records in state too. A missing
+// optional file gives no data. A file that has been read once gives the
+// same data, or the same error, again, without reading it.
 //
 // If ctx is done, readFile returns ctx.Err() at once and records nothing,
-// even during a read that hangs, as on a stalled network file system or a
-// pipe whose writer stalls. For that, a ctx that can be done costs a
-// goroutine (see fileRead), which closes the file when its read returns.
-// If pipes, the read may be of a file read once, so readFile records it in
-// state.pending, and the next call waits for it (until its own ctx is
-// done) and takes its outcome if the file is read once, rather than open
-// the file again and race the read for its content; a regular file is
-// then read again. So a file read once is opened once, and every read
-// gets what that one read gives.
+// even during a read that hangs, as on a stalled network file system, or
+// an open that waits for the writer of a named pipe. For that, a ctx that
+// can be done costs a goroutine, as a read cannot be stopped: if ctx is
+// done first, the goroutine stays until the read returns, then closes the
+// file, and what it read is lost. The next read of a file read once opens
+// it again.
 func readFile(ctx context.Context, fsys fs.FS, state *fileState, limit int64, pipes bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r := state.pending; r != nil {
-		select {
-		case <-r.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		state.pending = nil
-		if r.state.once {
-			state.info, state.once, state.data, state.readErr = r.state.info, true, r.state.data, r.state.readErr
-		}
-	}
 	if state.once {
 		return state.data, state.readErr
 	}
+	var r fileRead
 	if ctx.Done() == nil {
-		return readFileNow(ctx, fsys, state, limit, pipes)
-	}
-	r := &fileRead{ctx: ctx, fsys: fsys, state: *state, limit: limit, pipes: pipes, done: make(chan struct{})}
-	go r.run()
-	select {
-	case <-r.done:
-		state.info, state.once, state.data, state.readErr = r.state.info, r.state.once, r.state.data, r.state.readErr
-		return r.data, r.err
-	case <-ctx.Done():
-		if pipes {
-			state.pending = r
+		r = readPath(ctx, fsys, state.Path, limit, pipes)
+	} else {
+		done := make(chan fileRead, 1) // an abandoned read still sends, and ends
+		go func() { done <- readPath(ctx, fsys, state.Path, limit, pipes) }()
+		select {
+		case r = <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		return nil, ctx.Err()
 	}
-}
-
-// A fileRead is a read of a file by readFile in a goroutine of its own,
-// which may outlive the call, so it reads into a copy of the state of the
-// file. Once the call has returned, the read goes on: a later read of a
-// file read once takes its outcome (see readFile). Without a size limit,
-// the read of a file read once stops when ctx is done, so that an
-// abandoned read of an endless device, such as /dev/zero, ends; its
-// outcome is then errReadStopped. A read that waits for the writer of a
-// named pipe stops when ctx is done, with the pipe not read (see
-// waitWriter), so the next read opens it again.
-type fileRead struct {
-	ctx   context.Context
-	fsys  fs.FS
-	state fileState
-	limit int64
-	pipes bool
-	data  []byte
-	err   error
-	done  chan struct{} // closed once data, err and state are set
-}
-
-// run reads the file, then closes r.done.
-func (r *fileRead) run() {
-	defer close(r.done)
-	r.data, r.err = readFileNow(r.ctx, r.fsys, &r.state, r.limit, r.pipes)
-}
-
-// readFileNow is readFile without cancellation, except that the read of a
-// file read once with no size limit stops when ctx is done (see
-// fileRead).
-func readFileNow(ctx context.Context, fsys fs.FS, state *fileState, limit int64, pipes bool) ([]byte, error) {
-	state.info = nil
-	data, err := readPath(ctx, fsys, state, limit, pipes)
-	if err != nil && state.Optional && errors.Is(err, fs.ErrNotExist) {
+	state.info = r.info
+	if r.once {
+		state.once, state.data, state.readErr = true, r.data, r.err
+	}
+	if r.err != nil && state.Optional && errors.Is(r.err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	return data, err
+	return r.data, r.err
 }
 
-// readPath is readFile, missing optional files aside. Once a file read
-// once is open, and a named pipe has a writer, it records in state
-// whatever its read gives (see readOnceFile).
-func readPath(ctx context.Context, fsys fs.FS, state *fileState, limit int64, pipes bool) ([]byte, error) {
-	pipes = pipes && fsys == nil // a file system of WithFS may open a named pipe in blocking mode
-	// Check the file before opening it, as an fs.FS may block opening a
-	// named pipe until a writer opens it too.
-	info, err := stat(fsys, state.Path)
+// A fileRead is what readPath gives: the content of a file or the error of
+// its read and, once the file is open, the FileInfo of the version read
+// and whether the file is read once (see readOnce).
+type fileRead struct {
+	info os.FileInfo
+	once bool
+	data []byte
+	err  error
+}
+
+// readPath reads the file at path, in fsys if not nil, of at most limit
+// bytes (any size if limit <= 0), as readFile does, without cancellation:
+// as with os.ReadFile, the open of a named pipe waits for a writer. A
+// regular file fails if it changes, or the path names another file, while
+// it is read. If ctx is done once the file is open, readPath closes it
+// unread.
+func readPath(ctx context.Context, fsys fs.FS, path string, limit int64, pipes bool) fileRead {
+	info, err := stat(fsys, path)
 	if err != nil {
-		return nil, pathError(state.Path, err)
+		return fileRead{err: pathError(path, err)}
 	}
-	if err = checkFile(state.Path, info, limit, pipes); err != nil {
-		return nil, err
+	if err := checkFile(path, info, limit, pipes); err != nil {
+		return fileRead{err: err}
 	}
-	f, err := open(fsys, state.Path)
+	f, err := open(fsys, path)
 	if err != nil {
-		return nil, pathError(state.Path, err)
-	}
-	if info, err = f.Stat(); err != nil { // the path may name another file by now
-		f.Close()
-		return nil, pathError(state.Path, err)
-	}
-	if err = checkFile(state.Path, info, limit, pipes); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !info.Mode().IsRegular() { // checkFile accepted it: it is read once
-		return readOnceFile(ctx, f.(*os.File), state, limit)
+		return fileRead{err: pathError(path, err)}
 	}
 	defer f.Close()
+	if err := ctx.Err(); err != nil {
+		// readFile has abandoned this read: an open of a named pipe that a
+		// writer wakes leaves all its content to the next read, which may
+		// wait in an open too.
+		return fileRead{err: err}
+	}
 	var r io.Reader = f
 	if limit > 0 {
 		r = io.LimitReader(r, limit+1)
 	}
-	data, err := readAll(r, state.Path, limit)
+	data, err := readAll(r, path, limit)
+	if readOnce(info.Mode()) { // checkFile accepted it: it is read once
+		return fileRead{info: info, once: true, data: data, err: err}
+	}
 	if err != nil {
-		return nil, err
+		return fileRead{err: err}
 	}
 	after, err := f.Stat()
-	if err != nil {
-		return nil, pathError(state.Path, err)
+	switch {
+	case err != nil:
+		return fileRead{err: pathError(path, err)}
+	case !sameFile(fsys, info, after):
+		return fileRead{err: newError("", SourceFile, path, errors.New("file changed while being read"))}
 	}
-	if !sameFile(fsys, info, after) {
-		return nil, newError("", SourceFile, state.Path, errors.New("file changed while being read"))
-	}
-	state.info = info
-	return data, nil
-}
-
-// readOnceFile reads f, the open file of state, which is read once (see
-// readOnce), of at most limit bytes (any size if limit <= 0), and closes
-// it. A named pipe that no writer has opened yet is read once a writer
-// opens it (see waitWriter). If ctx is done first, readOnceFile returns
-// ctx.Err() and records nothing, so the next read opens the pipe again.
-// Otherwise it records in state that the file is read once and what its
-// read gives. Without a limit, the read stops with errReadStopped once
-// ctx is done (see fileRead).
-func readOnceFile(ctx context.Context, f *os.File, state *fileState, limit int64) ([]byte, error) {
-	f, head, err := waitWriter(ctx, f, state.Path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, pathError(state.Path, err)
-	}
-	state.info, state.once = info, true
-	data, err := readOnceData(ctx, f, head, state.Path, limit)
-	state.data, state.readErr = data, err
-	return data, err
-}
-
-// readOnceData reads head, then f, a file read once at path (see
-// readOnce), of at most limit bytes in all (any size if limit <= 0).
-// Without a limit, it stops with errReadStopped once ctx is done (see
-// fileRead).
-func readOnceData(ctx context.Context, f *os.File, head []byte, path string, limit int64) ([]byte, error) {
-	if err := blockingReads(f); err != nil {
-		return nil, pathError(path, err)
-	}
-	var r io.Reader = f
-	if limit <= 0 && ctx.Done() != nil {
-		r = ctxReader{ctx, f}
-	}
-	if len(head) > 0 {
-		r = io.MultiReader(bytes.NewReader(head), r)
-	}
-	if limit > 0 {
-		r = io.LimitReader(r, limit+1)
-	}
-	return readAll(r, path, limit)
+	return fileRead{info: info, data: data}
 }
 
 // readAll reads r, the content of the file at path, which fails if it
 // holds more than limit bytes (if limit > 0).
 func readAll(r io.Reader, path string, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(r)
-	switch {
-	case err == errReadStopped: // its message has no path
-		return nil, newError("", SourceFile, path, err)
-	case err != nil:
+	if err != nil {
 		return nil, pathError(path, err)
 	}
 	if limit > 0 && int64(len(data)) > limit {
@@ -397,25 +305,6 @@ func readAll(r io.Reader, path string, limit int64) ([]byte, error) {
 	}
 	return data, nil
 }
-
-// ctxReader reads from r until ctx is done.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-// Read reads from c.r, or returns errReadStopped once c.ctx is done.
-func (c ctxReader) Read(p []byte) (int, error) {
-	if c.ctx.Err() != nil {
-		return 0, errReadStopped
-	}
-	return c.r.Read(p)
-}
-
-// errReadStopped is the error of the only read of a file read once with
-// no size limit, stopped when the Init or Reload that made it stopped
-// (see fileRead). The file cannot be read again.
-var errReadStopped = errors.New("read stopped by a cancelled Init or Reload, and a pipe or device is read once: restart to read it")
 
 // readOnce reports whether a file of mode m is read once rather than as a
 // regular file: a named pipe, as for -config <(...), or a character
@@ -444,12 +333,12 @@ func stat(fsys fs.FS, path string) (os.FileInfo, error) {
 }
 
 // open opens the file at path for reading: in fsys if not nil (see
-// WithFS), or else with openFile.
+// WithFS), or else in the files of the operating system.
 func open(fsys fs.FS, path string) (fs.File, error) {
 	if fsys != nil {
 		return fsys.Open(path)
 	}
-	f, err := openFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -482,17 +371,11 @@ type fileReport struct {
 
 // decodeFile decodes the YAML document in data, read from path, into vals
 // and returns what else it finds (see fileReport). mode tells how to treat
-// unknown keys (see options.unknownRead). For a Set with secret vars, it
-// first fails on the aliases that copy a secret (see checkSecretAliases).
-// It then fails on the merge keys of data (see isMergeKey), wherever they
-// are, so that their keys are never left out unnoticed, as an unknown key
-// "<<" that a policy ignores or warns about would be.
+// unknown keys (see options.unknownRead). It first fails on the merge keys
+// of data (see isMergeKey), wherever they are, so that their keys are
+// never left out unnoticed, as an unknown key "<<" that a policy ignores
+// or warns about would be.
 func (s *Set) decodeFile(path string, data []byte, vals []staged, mode unknownRead) (fileReport, error) {
-	if s.secrets && bytes.IndexByte(data, '&') >= 0 {
-		if err := s.checkSecretAliases(path, data); err != nil {
-			return fileReport{}, err
-		}
-	}
 	if bytes.Contains(data, []byte("<<")) {
 		if err := checkMergeKeys(path, data); err != nil {
 			return fileReport{}, err
@@ -780,9 +663,6 @@ func (w *walker) read(e entry, path string) (staged, error) {
 	}
 	v, err := e.decode(w.dec, w.vals[b.index])
 	origin := positionOrigin(w.path, pos)
-	if p, ok := err.(*PanicError); ok {
-		return staged{}, newError(b.key, SourceFile, origin, p) // stops the walk, as dec is left anywhere
-	}
 	if err != nil {
 		return staged{}, yamlErrorAt(w.path, b, path, err)
 	}
@@ -929,93 +809,4 @@ func checkMergeKeys(path string, data []byte) error {
 		errs.add(fileError(path, pos, "", errMergeKey))
 	}
 	return errs.err()
-}
-
-// checkSecretAliases returns the errors of the aliases in data, the YAML
-// document read from path, that refer to an anchor on, inside or around
-// the value of a secret var. Such an alias would copy the secret into the
-// values of other vars, and into errors and logs. Anchors themselves are
-// allowed. The walker reports the other problems of the document.
-func (s *Set) checkSecretAliases(path string, data []byte) error {
-	c := aliasCheck{
-		path:    path,
-		dec:     yamltext.NewDecoder(bytes.NewBuffer(data), yamltext.ExpandAliases(false)),
-		anchors: make(map[string]string),
-	}
-	if tok, err := c.dec.PeekToken(); err != nil || tok.Kind() != yamltext.KindBeginMapping {
-		return nil
-	}
-	_ = c.node(&s.root, "") // the walker reports the errors of the document
-	return c.errs.err()
-}
-
-// An aliasCheck finds the aliases of a YAML document that copy a secret,
-// following the tree of keys as the walker does.
-type aliasCheck struct {
-	path    string
-	dec     *yamltext.Decoder
-	anchors map[string]string // the key of the secret that an anchor holds, or ""
-	errs    errorList
-}
-
-// node reads a node at the node n of the tree of keys (nil outside the
-// tree, or inside the value of a var), within the value of the secret var
-// with the key secret, if not empty.
-func (c *aliasCheck) node(n *node, secret string) error {
-	tok, err := c.dec.ReadToken()
-	if err != nil {
-		return err
-	}
-	return c.collection(tok, n, secret)
-}
-
-// collection checks tok, the token just read, and reads the rest of the
-// node if it starts a collection (see node).
-func (c *aliasCheck) collection(tok yamltext.Token, n *node, secret string) error {
-	if anchor := tok.Anchor(); anchor != "" {
-		held := secret
-		if held == "" && n != nil {
-			held = n.secret()
-		}
-		c.anchors[strings.Clone(anchor)] = held
-	}
-	switch tok.Kind() {
-	case yamltext.KindAlias:
-		if name := tok.String(); c.anchors[name] != "" {
-			c.errs.add(fileError(c.path, c.dec.TokenPosition(), "", fmt.Errorf(
-				"the alias %s copies the secret %s; secrets must not be copied", quote("*"+name), c.anchors[name])))
-		}
-	case yamltext.KindBeginSequence:
-		for c.dec.PeekKind() != yamltext.KindEndSequence {
-			if err := c.node(nil, secret); err != nil {
-				return err
-			}
-		}
-		_, err := c.dec.ReadToken()
-		return err
-	case yamltext.KindBeginMapping:
-		for c.dec.PeekKind() != yamltext.KindEndMapping {
-			key, err := c.dec.ReadToken()
-			if err != nil {
-				return err
-			}
-			if err := c.collection(key, nil, secret); err != nil {
-				return err
-			}
-			var child *node
-			if k := key.Kind(); n != nil && n.entry == nil && k != yamltext.KindBeginMapping && k != yamltext.KindBeginSequence && k != yamltext.KindAlias {
-				child = n.children[key.String()]
-			}
-			childSecret := secret
-			if childSecret == "" && child != nil && child.entry != nil && child.entry.common().secret {
-				childSecret = child.entry.common().key
-			}
-			if err := c.node(child, childSecret); err != nil {
-				return err
-			}
-		}
-		_, err := c.dec.ReadToken()
-		return err
-	}
-	return nil
 }

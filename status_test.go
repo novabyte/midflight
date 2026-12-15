@@ -4,8 +4,10 @@
 package midflight
 
 import (
+	"context"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -15,7 +17,7 @@ import (
 // TestStatus checks how Status follows Init and Reload. Misuse changes
 // nothing. A failure sets FailingSince and Err and keeps the values and
 // LastRead. A successful read sets LastRead and clears the failure.
-// Overrides do not change Status.
+// Overrides do not change the status of the sources.
 func TestStatus(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -79,6 +81,7 @@ func TestStatus(t *testing.T) {
 		if err := a.ClearOverride(t.Context(), "admin"); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // delivered, so Pending is 0 again
 		if got := s.Status(); !reflect.DeepEqual(got, st) {
 			t.Errorf("after an override and its clearing: %+v, want %+v", got, st)
 		}
@@ -193,5 +196,48 @@ func TestStatusDeprecatedKeys(t *testing.T) {
 	}
 	if got := s.Status().DeprecatedKeys; !reflect.DeepEqual(got, want[:2]) {
 		t.Errorf("without old keys in the files: DeprecatedKeys %q, want %q", got, want[:2])
+	}
+}
+
+// TestStatusPending checks Status.Pending: the number of updates applied
+// and not yet delivered, the one being delivered included. It grows by
+// one per update while an observer holds the delivery goroutine, folded
+// updates included, and is 0 once Sync returns.
+func TestStatusPending(t *testing.T) {
+	t.Parallel()
+	s := New(WithLogger(discard), withMaxQueue(2))
+	a := s.Define("a", 0, "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Status().Pending; n != 0 {
+		t.Fatalf("Pending = %d after Init, want 0", n)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.Observe(context.Background(), func(c Change[int]) {
+		if c.Value == 1 {
+			close(entered)
+			<-release
+		}
+	})
+	var got []int
+	for v := 1; v <= 5; v++ { // 4 folds 2 to 4, and 5 merges into the fold
+		if err := a.Override(t.Context(), v, "admin"); err != nil {
+			t.Fatal(err)
+		}
+		if v == 1 {
+			<-entered // the observer holds the delivery goroutine
+		}
+		got = append(got, s.Status().Pending)
+	}
+	if want := []int{1, 2, 3, 4, 5}; !slices.Equal(got, want) {
+		t.Errorf("Pending got %v, want %v", got, want)
+	}
+	close(release)
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Status().Pending; n != 0 {
+		t.Errorf("Pending = %d after Sync, want 0", n)
 	}
 }

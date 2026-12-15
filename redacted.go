@@ -109,9 +109,8 @@ type redactedValue interface {
 	// does. It holds the zero value of T if v is not a T.
 	redactAny(v any) any
 	// equalTo reports whether other, a Redacted[T], holds a value equal
-	// to the one held, using the WithEqual functions of funcs (see
-	// equalWith).
-	equalTo(other any, funcs *valueFuncs) bool
+	// to the one held (see equal).
+	equalTo(other any) bool
 	// copyWith returns a copy of the Redacted[T] whose value held is
 	// copied by fn, the copyFunc of T, with seen (see copyFunc).
 	copyWith(fn copyFunc, seen map[uintptr]reflect.Value) any
@@ -128,9 +127,9 @@ func (Redacted[T]) redactAny(v any) any {
 	return Redact(x)
 }
 
-func (r Redacted[T]) equalTo(other any, funcs *valueFuncs) bool {
+func (r Redacted[T]) equalTo(other any) bool {
 	o, _ := other.(Redacted[T])
-	return equalWith(funcs, r.Reveal(), o.Reveal())
+	return equal(r.Reveal(), o.Reveal())
 }
 
 func (r Redacted[T]) copyWith(fn copyFunc, seen map[uintptr]reflect.Value) any {

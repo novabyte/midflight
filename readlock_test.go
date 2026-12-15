@@ -359,10 +359,10 @@ func TestStaleRead(t *testing.T) {
 }
 
 // TestReloadFromCode checks the Reloads made by code that a Set runs: one
-// made by a Set check or a var check fails at once with ErrReentrant and
-// changes nothing, as it would wait for the reload or update that runs
-// it; one made by an observer, at Init or after, succeeds, as Init and
-// Reload release their locks before they wait for the observers.
+// made by a Set check waits for the reload or update that runs it until
+// its context is done, then fails and changes nothing; one made by an
+// observer, at Init or after, succeeds, as Init and Reload release their
+// locks before they wait for the observers.
 func TestReloadFromCode(t *testing.T) {
 	t.Parallel()
 	t.Run("check", func(t *testing.T) {
@@ -374,7 +374,9 @@ func TestReloadFromCode(t *testing.T) {
 		var got []error
 		s.Check(func(snap *Snapshot) error {
 			if armed.Load() {
-				got = append(got, s.Reload(t.Context()))
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				defer cancel()
+				got = append(got, s.Reload(ctx))
 			}
 			return nil
 		})
@@ -397,8 +399,8 @@ func TestReloadFromCode(t *testing.T) {
 			t.Fatalf("the check ran %d times, want 2", len(got))
 		}
 		for _, err := range got {
-			if !errors.Is(err, ErrReentrant) {
-				t.Errorf("Reload in a check: %v, want an error that wraps ErrReentrant", err)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Reload in a check: %v, want an error that wraps context.DeadlineExceeded", err)
 			}
 		}
 		wantValue(t, a, 5, SourceOverride)
@@ -450,7 +452,7 @@ func TestReloadFromCode(t *testing.T) {
 // error that wraps the error of the context and says that the config was
 // applied. The values stay applied, Status reports them loaded, a second
 // Init is an error, and the panic of the observer, once it returns, is
-// logged and reported to MetricsHooks rather than lost. Before, Init waited
+// logged rather than lost. Before, Init waited
 // for its observers with no context, so a slow observer held it whatever
 // its context.
 func TestInitObserversCanceled(t *testing.T) {
@@ -498,9 +500,4 @@ func TestInitObserversCanceled(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wantError(t, errors.New(logs.String()), "level=ERROR", "midflight: observer panicked, values applied")
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if !slices.Equal(rec.panics, []string{"a/observer"}) {
-		t.Errorf("panics %v, want the observer's", rec.panics)
-	}
 }

@@ -449,6 +449,45 @@ func TestSetObserve(t *testing.T) {
 	}
 }
 
+// TestSetObserveLaterVars checks that Set.Observe without vars also
+// watches the vars defined after the call, whether their slots are in the
+// chunk of the Snapshot that its previous call held in part (one var
+// before) or in a new chunk (a full chunk before). Before, the changes of
+// such a var made no call until a var defined before Observe changed.
+func TestSetObserveLaterVars(t *testing.T) {
+	t.Parallel()
+	for _, before := range []int{1, chunkSize} {
+		t.Run(fmt.Sprint(before), func(t *testing.T) {
+			t.Parallel()
+			s := New(WithEnvPrefix("T"), WithLookupEnv(mapEnv(map[string]string{"T_B": "3"})), WithLogger(discard))
+			for i := range before {
+				s.Define(fmt.Sprintf("a%d", i), 1, "")
+			}
+			var b *Var[int]
+			var got []int
+			s.Observe(t.Context(), func(snap *Snapshot) {
+				if b == nil { // the first call, before b is defined
+					got = append(got, 0)
+					return
+				}
+				got = append(got, b.In(snap))
+			})
+			b = s.Define("b", 2, "", Dynamic())
+			s.Define("c", 4, "", Dynamic()) // keeps its default
+			if err := s.Init(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Override(t.Context(), 5, "admin"); err != nil {
+				t.Fatal(err)
+			}
+			syncSet(t, s)
+			if want := []int{0, 3, 5}; !slices.Equal(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // TestSetObserveVars checks Set.Observe given vars and groups: fn is called
 // once per update that changes one of the vars or a field of the groups,
 // with that update's Snapshot, and not for other vars.
@@ -669,6 +708,61 @@ func TestObserveFirstCallPanic(t *testing.T) {
 	}
 }
 
+// TestObservePendingCallPanic checks that an observer is removed, and the
+// panic goes on to the caller of Observe, when the call that Observe makes
+// after the first one panics: the call with a value delivered while the
+// first call ran. Before, only a panic of the first call removed it; one
+// of the later call left it registered and marked as starting, so that it
+// was never called again.
+func TestObservePendingCallPanic(t *testing.T) {
+	t.Parallel()
+	s := New(WithLogger(discard))
+	a := s.Define("a", 0, "", Dynamic())
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// update makes an update that is delivered while the first call runs,
+	// so that Observe calls the observer again before it returns.
+	update := func(v int) {
+		if err := a.Override(t.Context(), v, ""); err != nil {
+			t.Error(err)
+		}
+		if err := s.Sync(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}
+	var calls, batches []int
+	wantPanicMsg(t, "pending call", func() {
+		a.Observe(context.Background(), func(c Change[int]) {
+			calls = append(calls, c.Value)
+			if c.Initial {
+				update(1)
+				return
+			}
+			panic("pending call")
+		})
+	})
+	wantPanicMsg(t, "pending call", func() {
+		s.Observe(context.Background(), func(snap *Snapshot) {
+			if batches = append(batches, a.In(snap)); len(batches) == 1 {
+				update(2)
+				return
+			}
+			panic("pending call")
+		})
+	})
+	if err := a.Override(t.Context(), 3, ""); err != nil {
+		t.Fatal(err)
+	}
+	syncSet(t, s)
+	s.mu.Lock()
+	left := len(a.obs) + len(s.observers)
+	s.mu.Unlock()
+	if !slices.Equal(calls, []int{0, 1}) || !slices.Equal(batches, []int{1, 2}) || left != 0 {
+		t.Errorf("calls %v and batches %v, want [0 1] and [1 2]; %d observers left", calls, batches, left)
+	}
+}
+
 // TestSetObserveNoVars checks that Set.Observe makes its first call on a
 // Set without vars too.
 func TestSetObserveNoVars(t *testing.T) {
@@ -741,16 +835,14 @@ func TestObserveContext(t *testing.T) {
 }
 
 // TestObserverPanic checks that any observer panic after Init is logged
-// once, with the stack of the delivery goroutine, and reported to
-// MetricsHooks.Panicked once. It keeps the values applied and the update
-// successful, and does not keep the change from other observers. The
-// observer stays registered and Status stays OK.
+// once, with the stack of the delivery goroutine. It keeps the values
+// applied and the update successful, and does not keep the change from
+// other observers. The observer stays registered and Status stays OK.
 func TestObserverPanic(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
-	var r recorder
 	path := writeFile(t, "a: 1\nb: 1\ng: {x: 1}\n")
-	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
 	a := s.Define("a", 0, "", Dynamic())
 	b := s.Define("b", 0, "", Dynamic())
 	type xCfg struct{ X int }
@@ -814,7 +906,6 @@ func TestObserverPanic(t *testing.T) {
 	if want := []int{1, 2, 3}; !slices.Equal(gs, want) || changes != 3 || batches != 4 {
 		t.Errorf("group observer got %v, want %v; %d changes, %d batches", gs, want, changes, batches)
 	}
-	r.wantPanics(t, "a/observer", "a/observer", "/observer", "/observer", "a/observer")
 	out := logs.String()
 	if n := strings.Count(out, `level=ERROR msg="midflight: observer panicked, values applied"`); n != 5 {
 		t.Errorf("%d records of panics, want 5:\n%s", n, out)
@@ -866,7 +957,6 @@ func TestObserverPanicFailsInit(t *testing.T) {
 	if st := s.Status(); !st.Loaded {
 		t.Errorf("status %+v", st)
 	}
-	r.wantPanics(t, "a/observer")
 	if got := r.triggers(); !slices.Equal(got, []string{"init"}) {
 		t.Errorf("reads %q", got)
 	}
@@ -924,8 +1014,7 @@ func TestInitWaitsForObservers(t *testing.T) {
 	t.Run("Observe in progress", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			var logs syncBuffer
-			s := New(WithLogger(textLogger(&logs, false)))
+			s := New(WithLogger(discard))
 			a := s.Define("a", 0, "")
 			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
@@ -935,17 +1024,13 @@ func TestInitWaitsForObservers(t *testing.T) {
 			go a.Observe(context.Background(), func(c Change[int]) {
 				if got = append(got, c.Value); c.Value == 0 {
 					<-release
-					return
 				}
-				panic("observer bug")
 			})
 			var batches []int
 			go s.Observe(context.Background(), func(snap *Snapshot) {
 				if batches = append(batches, a.In(snap)); a.In(snap) == 0 {
 					<-release
-					return
 				}
-				panic("set observer bug")
 			}, a)
 			synctest.Wait()
 			if err := s.Init(t.Context()); err != nil { // the first calls still wait
@@ -956,21 +1041,12 @@ func TestInitWaitsForObservers(t *testing.T) {
 			if !slices.Equal(got, []int{0, 1}) || !slices.Equal(batches, []int{0, 1}) {
 				t.Errorf("observers got %v and %v, want [0 1] each", got, batches)
 			}
-			for _, want := range []string{
-				`msg="midflight: observer panicked, values applied" key=a origin=early`,
-				`msg="midflight: observer panicked, values applied" err="midflight: panic: set observer bug"`,
-			} {
-				if !strings.Contains(logs.String(), want) {
-					t.Errorf("the panic of the call after the first is not logged by its goroutine: no %s in\n%s", want, logs.String())
-				}
-			}
 		})
 	})
 	t.Run("Init in the first call", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			var logs syncBuffer
-			s := New(WithLogger(textLogger(&logs, false)))
+			s := New(WithLogger(discard))
 			a := s.Define("a", 0, "")
 			if err := a.Override(t.Context(), 1, "early"); err != nil {
 				t.Fatal(err)
@@ -980,8 +1056,6 @@ func TestInitWaitsForObservers(t *testing.T) {
 			a.Observe(context.Background(), func(c Change[int]) {
 				if got = append(got, c.Value); c.Value == 0 {
 					loadErr = s.Init(t.Context())
-				} else {
-					panic("observer bug")
 				}
 			})
 			if loadErr != nil {
@@ -989,9 +1063,6 @@ func TestInitWaitsForObservers(t *testing.T) {
 			}
 			if want := []int{0, 1}; !slices.Equal(got, want) {
 				t.Errorf("observer got %v, want %v", got, want)
-			}
-			if !strings.Contains(logs.String(), `msg="midflight: observer panicked, values applied" key=a origin=early`) {
-				t.Errorf("the panic of the call after the first is not logged:\n%s", logs.String())
 			}
 		})
 	})

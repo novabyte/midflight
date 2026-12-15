@@ -29,12 +29,10 @@ import (
 // package docs). Values that need no copy, such as numbers, strings and
 // durations, are read without allocating.
 //
-// A panic in user code that a read calls, such as a [WithClone] function
-// or a marshaler, goes on to the reader: Load, In, Info, String,
-// [Set.All], the reads of a [Group], the flag's String and
-// [Set.PrintDefaults]. So does one that Set.Define or Set.Bind calls for
-// the default. Updates recover such panics (see "Errors and panics" in
-// the package docs).
+// A panic of a marshaler that a read calls goes on to the reader: Info,
+// String, [Set.All], the flag's String and [Set.PrintDefaults]. So does
+// one that Set.Define or Set.Bind calls for the default, and one that an
+// update calls (see "Errors and panics" in the package docs).
 //
 // A Var is safe for concurrent use.
 type Var[T any] struct {
@@ -55,16 +53,6 @@ type Var[T any] struct {
 	// again onto them, as for the current override (see Set.derive).
 	startOverride layer[T]
 	obs           []*observer[Change[T]] // copied on write
-
-	// readEarly records that the program read the early state of the var
-	// (see state.early). Load, In and the reads of a Group set it (see
-	// loadSlow, Group.readBefore), but not the reads of a Set check (see
-	// Set.runsCheck) nor the first call of a Set.Observe observer of
-	// the var, which the first successful read calls again (see
-	// Set.keepUnread). That read reports the var if it changes its value
-	// (see settle); nothing reads readEarly afterwards. It sits just
-	// before typ, after the fields of the read path (see typ).
-	readEarly atomic.Bool
 
 	// typ is the value type of the Var[any] that Set.Bind makes for a
 	// field bound from its usage tag alone, as no type parameter can name
@@ -146,14 +134,8 @@ func (ls *sourceLayers[T]) top() (Source, *layer[T]) {
 //     which only a restart applies.
 //   - cleared is the origin given to ClearOverride when the state comes
 //     from clearing an override, for the logs.
-//   - direct tells Var.Load to return value as it is, unless a Set check
-//     runs: the value needs no copy, and the state was stored by or after
-//     the first successful read, so its reads are not reads before Init
-//     (see Var.settle).
-//   - early marks the state that Set.Define stores, holding the default,
-//     until the first successful read replaces it (see Var.settle). It
-//     is never direct, so the reads that get it are recorded (see
-//     Var.readEarly).
+//   - direct tells Var.Load to return value as it is. It is set in every
+//     state of a var whose clone is nil, as its values need no copy.
 type state[T any] struct {
 	value   T
 	source  Source
@@ -162,7 +144,6 @@ type state[T any] struct {
 	version uint64
 	pending *state[T]
 	direct  bool
-	early   bool
 }
 
 // A stateHead is what a Set reads of a state other than its value, which
@@ -171,7 +152,6 @@ type stateHead struct {
 	source  Source
 	origin  string
 	version uint64
-	early   bool // see state.early
 	pending bool // the state has a value pending for a restart
 }
 
@@ -292,9 +272,10 @@ func resolveOptions[T any](opts []VarOption) (varOptions[T], string) {
 	return o, ""
 }
 
-// Secret returns a VarOption that marks a var as secret. Its value never
-// shows in logs, errors (those of checks too), [Set.All], [Var.Info], the
-// flag help or the flag's Get method:
+// Secret returns a VarOption that marks a var as secret. Midflight leaves
+// its value out of logs, errors (those of checks too), [Set.All],
+// [Var.Info], the flag help and the flag's Get method, with the exceptions
+// listed in "Secrets" in the package docs:
 //
 //	token := cfg.Define("api.token", "", "API token", midflight.Secret())
 //
@@ -371,10 +352,10 @@ var ErrRequired = errors.New("required")
 
 // Check returns a VarOption that makes fn validate every value of the
 // var, from any source, before it is applied. A value for which fn
-// returns an error or panics (see [PanicError]) is rejected, and the var
-// keeps its value. Checks run in order. See "Checks" in the package docs
-// for when they run, and when one that changes values or reloads gets
-// [ErrReentrant]. To check values that depend on each other, see
+// returns an error is rejected, and the var keeps its value. A panic in
+// fn reaches the caller of the update, which applies nothing. Checks run
+// in order. See "Checks" in the package docs for when they run, and what
+// they may call. To check values that depend on each other, see
 // [Set.Check].
 //
 // Define runs the checks on the default and panics if one fails, except
@@ -457,11 +438,14 @@ func Alias(key string) VarOption {
 //	password := cfg.Define("db.password", "", "database password", midflight.Secret(), midflight.EnvFile())
 //	// MYAPP_DB_PASSWORD_FILE=/run/secrets/db_password
 //
-// The file must be a regular file, not a pipe, within the size limit
-// (see [WithMaxFileSize]), in the file system of [WithFS] if given. Like
-// the environment, it is read once, by Init, so a value that must change
-// at runtime, such as a rotated credential, belongs in a watched YAML file
-// instead (see [Watch]). An empty file is ignored, like an empty variable,
+// The file is read within the size limit (see [WithMaxFileSize]), in the
+// file system of [WithFS] if given, and may be a pipe or a device, as in
+// NAME_FILE=/dev/stdin. Like the environment, it is read once, by Init, so
+// a value that must change at runtime, such as a rotated credential,
+// belongs in a watched YAML file instead (see [Watch]). A read that
+// follows a failed Init reads it again (see "Before Init" in the package
+// docs), and so gets only what is left of a pipe. An empty file is
+// ignored, like an empty variable,
 // and so is one that holds null, unless the var takes text as it is (see
 // "Sources and precedence" in the package docs). NAME_FILE is never listed
 // as an unknown environment variable (see [Status].UnknownEnv).
@@ -484,38 +468,14 @@ func (v *Var[T]) Key() string { return v.key }
 // program follows the changes of a Dynamic var. A value holding slices,
 // maps or pointers is copied (see "Reading values" in the package docs).
 //
-// A Set check must read with [Var.In], not Load: a call of Load from a
-// check of the Set of the var makes the update fail (see "Checks" in the
-// package docs). Before [Set.Init], Load returns the default (see "Before
-// Init" in the package docs); only [Set.Status] reports a missing Init.
+// In a Set check, Load reads the running value, not that of the update:
+// the check reads the update with [Var.In] (see "Checks" in the package
+// docs). Before [Set.Init], Load returns the default (see "Before Init"
+// in the package docs); only [Set.Status] reports a missing Init.
 func (v *Var[T]) Load() T {
-	if st := v.cur.Load(); st.direct && v.set.checking.Load() == nil {
+	st := v.cur.Load()
+	if st.direct {
 		return st.value
-	}
-	return v.loadSlow()
-}
-
-// loadSlow is Load off the fast path: for a value that needs a copy,
-// before the first successful read, or while a Set check of the Set of v
-// runs. A call made by a goroutine that runs a check is recorded, for
-// runChecks to fail the check if the call is its own (see
-// checkReads.load). Any other call that gets the early state of v is
-// recorded for the warning of the first successful read (see readEarly),
-// with one atomic store the first time. Once the sources are read, and
-// when no check runs, this costs one test of the state loaded.
-func (v *Var[T]) loadSlow() T {
-	st := v.loadState()
-	if r := v.set.checking.Load(); r != nil {
-		var secret *base
-		if v.secret {
-			secret = &v.base
-		}
-		if r.load(v.key, secret) {
-			return v.copy(st.value)
-		}
-	}
-	if st.early && !v.readEarly.Load() { // a store on each read would make readers write a shared line
-		v.readEarly.Store(true)
 	}
 	return v.copy(st.value)
 }
@@ -526,8 +486,7 @@ func (v *Var[T]) loadState() *state[T] { return v.cur.Load() }
 // storeState makes st the current state of v.
 func (v *Var[T]) storeState(st *state[T]) { v.cur.Store(st) }
 
-// copy returns a copy of value for a reader (see Var). The panic of a
-// WithClone function goes on, as a read returns no error.
+// copy returns a copy of value for a reader (see Var).
 func (v *Var[T]) copy(value T) T {
 	if v.clone == nil {
 		return value
@@ -535,22 +494,18 @@ func (v *Var[T]) copy(value T) T {
 	return v.clone(value)
 }
 
-// store replaces *ptr with a copy, as copy does, for an update: the panic
-// of a WithClone function is its error (see PanicError).
-func (v *Var[T]) store(ptr *T) error {
-	if v.clone == nil {
-		return nil
+// store replaces *ptr with a copy, as copy does, so that the var keeps
+// its own copy of a value given to it, or that a source is read onto.
+func (v *Var[T]) store(ptr *T) {
+	if v.clone != nil {
+		*ptr = v.clone(*ptr)
 	}
-	if p := catch(PanicClone, func() { *ptr = v.clone(*ptr) }); p != nil {
-		return v.redactPanic(p)
-	}
-	return nil
 }
 
 // Info describes the var: its key, usage and options, and its current
 // value with its source and origin. The value and its text are empty if
-// the var is secret; Load returns it. The panic of a marshaler or a
-// [WithClone] function goes on to the caller.
+// the var is secret; Load returns it. The panic of a marshaler goes on to
+// the caller.
 func (v *Var[T]) Info() Info { return v.info(v.loadState()) }
 
 // info describes the var with the value of st, a *state[T].
@@ -615,13 +570,12 @@ func (v *Var[T]) GoString() string {
 //   - the var is restart-only and the sources have been read (the error
 //     wraps [ErrRestartOnly], whatever value is);
 //   - value fails a check of the var or, after Init, of the Set;
-//   - a check or a [WithEqual] or [WithClone] function panics (see
-//     [PanicError]);
-//   - ctx is done before the lock is taken (the error wraps ctx.Err());
-//   - it is called by code that an update runs (see [ErrReentrant]).
+//   - ctx is done before the lock is taken (the error wraps ctx.Err()).
 //
-// To change vars that a Set check ties together, use [Set.Update].
-// Override panics if ctx is nil.
+// Called by code that an update runs, Override waits until ctx is done
+// (see "Errors and panics" in the package docs). A panic in a check
+// reaches the caller and applies nothing. To change vars that a Set check
+// ties together, use [Set.Update]. Override panics if ctx is nil.
 func (v *Var[T]) Override(ctx context.Context, value T, origin string) error {
 	if ctx == nil {
 		panic("midflight: Override called with a nil Context")
@@ -629,11 +583,8 @@ func (v *Var[T]) Override(ctx context.Context, value T, origin string) error {
 	if refused, err := v.set.refused(v, SourceOverride, staged{ok: true, origin: origin}); refused {
 		return err
 	}
-	err := v.store(&value)
-	if err == nil {
-		err = v.check(value)
-	}
-	if err != nil {
+	v.store(&value)
+	if err := v.check(value); err != nil {
 		e := newErrorMsg(v.key, SourceOverride, origin, err, fmt.Sprintf("midflight: %s: %v", v.key, err))
 		v.set.metricRejected(v.key, SourceOverride, rejectReason(err), e)
 		return e
@@ -654,14 +605,14 @@ func (v *Var[T]) Override(ctx context.Context, value T, origin string) error {
 //   - the var is restart-only and the sources have been read (the error
 //     wraps [ErrRestartOnly]);
 //   - the var is [Required] and no other source sets it;
-//   - the revealed value fails a check of the Set, or a check or a
-//     [WithEqual] function panics (see [PanicError]);
-//   - ctx is done before the lock is taken (the error wraps ctx.Err());
-//   - it is called by code that an update runs (see [ErrReentrant]).
+//   - the revealed value fails a check of the Set;
+//   - ctx is done before the lock is taken (the error wraps ctx.Err()).
 //
-// Overrides that a Set check ties together, or that together make every
-// reload fail, are cleared together with [Set.Update]. ClearOverride
-// panics if ctx is nil.
+// Called by code that an update runs, ClearOverride waits until ctx is
+// done, as Override does. A panic in a check reaches the caller, as for
+// Override. Overrides that a Set check ties
+// together, or that together make every reload fail, are cleared together
+// with [Set.Update]. ClearOverride panics if ctx is nil.
 func (v *Var[T]) ClearOverride(ctx context.Context, origin string) error {
 	if ctx == nil {
 		panic("midflight: ClearOverride called with a nil Context")
@@ -684,16 +635,18 @@ func (v *Var[T]) ClearOverride(ctx context.Context, origin string) error {
 // with the latest value: fn never sees an older value after a newer one,
 // but may miss values (see "Observing changes" in the package docs). fn
 // may change vars, but must return quickly, as it delays every later
-// update; [Set.Sync] called by fn returns an error that wraps
-// [ErrReentrant]. If an update is delivered during the first call,
+// update, and must not call [Set.Sync], which would wait until its
+// context is done. If an update is delivered during the first call,
 // Observe calls fn again before it returns. Neither Init nor Sync waits
 // for that call, so the first call may call them, unless Observe itself
 // runs on the delivery goroutine.
 //
-// A panic in fn is recovered (see [PanicError]), and fn keeps getting
-// changes. Init returns the panic of a call with the values it read, so
-// fn must not wait for Init to return. If the first call panics, the
-// observer is removed and the panic goes on.
+// A panic in a call on the delivery goroutine is recovered and logged
+// (see [PanicError]), and fn keeps getting changes. Init returns the panic
+// of a call with the values it read, so fn must not wait for Init to
+// return. The calls that Observe makes itself are not recovered: if one
+// panics, the observer is removed and the panic goes on to the caller of
+// Observe.
 //
 // After stop, fn is not called again, though a call already started may
 // still run. Observe panics if ctx or fn is nil.
@@ -740,7 +693,7 @@ func (v *Var[T]) observe(ctx context.Context, fn func(Change[T])) (stop func()) 
 	v.set.mu.Lock()
 	v.obs = append(slices.Clip(v.obs), o)
 	v.set.mu.Unlock()
-	return stopWith(ctx, o.start(v.set, func() {
+	return stopWith(ctx, o.start(func() {
 		v.set.mu.Lock()
 		v.obs = slices.DeleteFunc(slices.Clone(v.obs), func(x *observer[Change[T]]) bool { return x == o })
 		v.set.mu.Unlock()
@@ -762,8 +715,9 @@ func stopWith(ctx context.Context, stop func()) func() {
 // the delivery goroutine calls deliver (see Set.drain), which calls fn
 // unless the first call is in progress: it then marks the observer
 // pending, and start makes one more call once the first returns. next
-// and the fields below mu are used with mu held. The panic of a call is
-// recovered and returned as the error that fail gives.
+// and the fields below mu are used with mu held. The panic of a call of
+// deliver is recovered and returned as the error that fail gives; that of
+// a call of start goes on.
 type observer[T any] struct {
 	fn      func(T)
 	next    func() (T, bool)               // the value to call fn with, if any
@@ -778,58 +732,49 @@ type observer[T any] struct {
 
 // start makes the first call to fn and returns the function that stops
 // the observer, which calls remove. The observer must be created
-// starting, so that deliver makes no call before start is done.
+// starting, so that deliver makes no call before start is done. While
+// deliver was called during its calls, start calls fn again with the
+// latest value; nothing waits for those calls, not even Init or Sync.
 //
-// If the first call panics, in fn or prepare, the observer is stopped and
+// The calls of start are not recovered, as they run on the goroutine of
+// Observe. If one panics, in fn or prepare, the observer is stopped and
 // removed, as its stop function is never returned, and the panic goes
-// on. Otherwise, while deliver was called during its calls, start calls
-// fn again with the latest value. It logs and reports the panics of those
-// calls with s, as after an update; nothing waits for them, not even
-// Init or Sync. o.mu must not be held.
-func (o *observer[T]) start(s *Set, remove func()) (stop func()) {
+// on. o.mu must not be held.
+func (o *observer[T]) start(remove func()) (stop func()) {
 	stop = sync.OnceFunc(func() {
 		remove()
 		o.mu.Lock()
 		o.stopped = true
 		o.mu.Unlock()
 	})
+	done := false
+	defer func() {
+		if !done {
+			o.mu.Lock()
+			o.starting, o.stopped = false, true
+			o.mu.Unlock()
+			stop()
+		}
+	}()
 	o.mu.Lock()
 	v, ok := o.next()
 	o.mu.Unlock()
 	if ok {
-		func() {
-			done := false
-			defer func() {
-				if !done {
-					o.mu.Lock()
-					o.starting, o.stopped = false, true
-					o.mu.Unlock()
-					stop()
-				}
-			}()
-			if o.prepare != nil {
-				v = o.prepare(v)
-			}
-			o.fn(v)
-			done = true
-		}()
+		o.call(v)
 	}
-	var errs []error
 	o.mu.Lock()
 	for o.pending && !o.stopped {
 		o.pending = false
 		v, ok := o.next()
 		o.mu.Unlock()
 		if ok {
-			if err := o.call(v); err != nil {
-				errs = append(errs, err)
-			}
+			o.call(v)
 		}
 		o.mu.Lock()
 	}
 	o.starting = false
 	o.mu.Unlock()
-	s.reportPanics(errors.Join(errs...), true)
+	done = true
 	return stop
 }
 
@@ -856,32 +801,25 @@ func (o *observer[T]) deliver() error {
 	if !ok {
 		return nil
 	}
-	return o.call(v)
-}
-
-// call calls fn with v, after prepare if any, and returns the error of
-// the panic of either. o.mu must not be held.
-func (o *observer[T]) call(v T) error {
-	if o.prepare != nil {
-		if p := catch(PanicClone, func() { v = o.prepare(v) }); p != nil {
-			return o.fail(v, p)
-		}
-	}
-	if p := catch(PanicObserver, func() { o.fn(v) }); p != nil {
+	if p := catch(panicObserver, func() { o.call(v) }); p != nil {
 		return o.fail(v, p)
 	}
 	return nil
 }
 
-// check runs the checks of the var on value. The panic of a check is its
-// error (see PanicError). Errors are redacted for a secret var.
+// call calls fn with v, after prepare if any. o.mu must not be held.
+func (o *observer[T]) call(v T) {
+	if o.prepare != nil {
+		v = o.prepare(v)
+	}
+	o.fn(v)
+}
+
+// check runs the checks of the var on value. Errors are redacted for a
+// secret var; the panic of a check goes on to the caller.
 func (v *Var[T]) check(value T) error {
 	for _, fn := range v.checks {
-		var err error
-		if p := catch(PanicCheck, func() { err = fn(value) }); p != nil {
-			return v.redactPanic(p)
-		}
-		if err != nil {
+		if err := fn(value); err != nil {
 			return &checkError{v.redact(err)} // checks may show the value
 		}
 	}
@@ -891,35 +829,29 @@ func (v *Var[T]) check(value T) error {
 // start returns the value that a source of v is read onto: the zero
 // value, or for a var that merges (see merges) a deep copy of below if
 // below.ok, else of the default. It is a copy because package yaml
-// writes into it in place. The error is the panic of a WithClone
-// function (see store).
-func (v *Var[T]) start(below staged) (T, error) {
+// writes into it in place.
+func (v *Var[T]) start(below staged) T {
 	var value T
 	if !v.merge {
-		return value, nil
+		return value
 	}
 	if below.ok {
 		value, _ = below.value.(T)
 	} else {
 		value = v.def
 	}
-	err := v.store(&value)
-	return value, err
+	v.store(&value)
+	return value
 }
 
 // decode reads a value of the var from dec onto below, the value of the
 // files before (see start). Its error is not redacted, as the caller
-// redacts it with its position (see yamlError), except for the
-// *PanicError of an unmarshaler, after which dec cannot be read further.
+// redacts it with its position (see yamlError). The panic of an
+// unmarshaler goes on to the caller.
 func (v *Var[T]) decode(dec *yamltext.Decoder, below staged) (any, error) {
-	value, err := v.start(below)
-	if err != nil {
-		return nil, err
-	}
+	value := v.start(below)
 	ptr := v.target(&value)
-	if p := catch(PanicUnmarshal, func() { err = yaml.UnmarshalDecode(dec, ptr, v.set.yamlOptions()) }); p != nil {
-		return nil, v.redactPanic(p)
-	}
+	err := yaml.UnmarshalDecode(dec, ptr, v.set.yamlOptions())
 	v.result(&value, ptr)
 	if err != nil {
 		return nil, err
@@ -982,27 +914,19 @@ func (v *Var[T]) parseOnto(texts []string, below staged) (any, error) {
 // of each later list are appended, and the pairs of each later KeyValues
 // text are added (see Var.readPairs).
 func (v *Var[T]) unmarshal(texts []string, below staged, flag bool) (T, error) {
-	value, err := v.start(below)
-	if err != nil {
-		return value, err
-	}
-	if p := catch(PanicUnmarshal, func() {
-		value, err = v.fromText(texts[0], value, flag)
-		for _, text := range texts[1:] {
-			if err != nil {
-				break
-			}
-			if v.pairs {
-				value, err = v.readPairs(text, value)
-				continue
-			}
-			var more T
-			if more, err = v.fromText(text, more, flag); err == nil {
-				value = appendItems(value, more)
-			}
+	value, err := v.fromText(texts[0], v.start(below), flag)
+	for _, text := range texts[1:] {
+		if err != nil {
+			break
 		}
-	}); p != nil {
-		return value, v.redactPanic(p)
+		if v.pairs {
+			value, err = v.readPairs(text, value)
+			continue
+		}
+		var more T
+		if more, err = v.fromText(text, more, flag); err == nil {
+			value = appendItems(value, more)
+		}
 	}
 	if err != nil {
 		return value, v.redact(err)
@@ -1097,15 +1021,6 @@ func (v *Var[T]) valueType() reflect.Type {
 		return v.typ
 	}
 	return reflect.TypeFor[T]()
-}
-
-// equal reports whether a and b are equal values of the var, with the
-// WithEqual functions of its Set (see equalWith).
-func (v *Var[T]) equal(a, b T) bool {
-	if v.typ != nil {
-		return v.set.funcs.equalValues(v.typ, a, b)
-	}
-	return equalWith(v.set.funcs, a, b)
 }
 
 // parseList reads a list of simple values from text: items separated by
@@ -1218,25 +1133,27 @@ func (v *Var[T]) layered(updates []layerUpdate) (Source, layer[T]) {
 // resolve returns the state that the layer changes in updates (all of v)
 // would give v, the kind of change from its current state, and the new
 // values of lower sources that stay hidden by a higher one. It changes
-// nothing, as it calls WithEqual functions, which may panic. Once frozen
+// nothing: apply stores the states once every var is resolved and the
+// Set checks pass. Once frozen
 // (the sources have been read successfully), a restart-only var keeps
 // its value and records the one its sources give as pending. It returns
-// the current state for a var that does not change: Set check skipping
-// relies on that identity. Set.updateMu must be held, and Set.mu not.
+// the current state for a var that does not change, so that the Snapshot
+// of the update shares its chunk (see Snapshot.with) and a Group keeps
+// the struct it built (see Group.build). Set.updateMu must be held.
 func (v *Var[T]) resolve(updates []layerUpdate, frozen bool) (any, changeKind, []hiddenValue) {
 	src, l := v.layered(updates)
 	old := v.loadState()
 	if !v.dynamic && frozen {
-		same := v.equal(old.value, l.value) // once, as it may call a function of WithEqual
+		same := equal(old.value, l.value)
 		return v.resolveRestartOnly(old, src, l, same), v.restartKind(old, l, same), nil
 	}
 	hidden := v.hidden(updates, src, l)
-	valueChanged := !v.equal(old.value, l.value)
+	valueChanged := !equal(old.value, l.value)
 	if !valueChanged && old.source == src && old.origin == l.origin {
 		return old, noChange, hidden
 	}
 	st := &state[T]{value: l.value, source: src, origin: l.origin, cleared: v.cleared(updates), version: old.version,
-		direct: v.clone == nil} // stored by the first successful read at the earliest (see settle)
+		direct: v.clone == nil}
 	if valueChanged {
 		st.version++
 		return st, valueChange, hidden
@@ -1271,7 +1188,7 @@ func (v *Var[T]) restartKind(old *state[T], l layer[T], same bool) changeKind {
 			return restartCleared
 		}
 		return noChange
-	case old.pending != nil && v.equal(old.pending.value, l.value):
+	case old.pending != nil && equal(old.pending.value, l.value):
 		return noChange
 	}
 	return restartChange
@@ -1305,7 +1222,7 @@ func (v *Var[T]) hidden(updates []layerUpdate, top Source, l layer[T]) []hiddenV
 			continue
 		}
 		next := toLayer[T](u.st)
-		if old := v.layers.at(u.src); old.ok && v.equal(old.value, next.value) {
+		if old := v.layers.at(u.src); old.ok && equal(old.value, next.value) {
 			continue
 		}
 		hidden = append(hidden, hiddenValue{src: u.src, value: next.value, origin: next.origin, by: top, byOrigin: l.origin})
@@ -1343,37 +1260,13 @@ func (v *Var[T]) commit(updates []layerUpdate, st any) {
 	}
 }
 
-// settle replaces the current state of v with a copy that is not early
-// and that Load may return as it is if the value needs no copy. It does
-// so if the state is early (see state.early), or if it is not direct
-// although the value needs no copy (see state.direct). The first
-// successful read calls it once its values are stored: until then, reads
-// of early states are recorded. It reports whether the program read v
-// before (see readEarly) and the read changed its value: the early state
-// holds the default at version 1, and only a change of value increases
-// it. Set.updateMu and Set.mu must be held.
-func (v *Var[T]) settle() bool {
-	st := v.loadState()
-	if st.early || !st.direct && v.clone == nil {
-		c := *st
-		c.early, c.direct = false, v.clone == nil
-		v.storeState(&c)
-	}
-	return st.version > 1 && v.readEarly.Load()
-}
-
-// readBefore returns the record of the reads of v before the first
-// successful read (see readEarly).
-func (v *Var[T]) readBefore() *atomic.Bool { return &v.readEarly }
-
 // sourcesState returns the state that a restart would give v once the
 // layer changes in updates (all of v) are made. That is the state of its
 // sources with the override that the first successful read applied, as
 // the program makes it again before Init (read again onto the sources if
 // it is text, see Set.derive), but without the overrides made or cleared
 // since, which a restart loses. For a frozen restart-only var, it is the
-// pending state, if any. It calls no WithEqual function. Set.mu or
-// Set.updateMu must be held.
+// pending state, if any. Set.mu or Set.updateMu must be held.
 func (v *Var[T]) sourcesState(updates []layerUpdate) any {
 	start := *v.layers.at(SourceOverride)
 	if v.overrideChanged {
@@ -1397,8 +1290,8 @@ func (v *Var[T]) sourcesState(updates []layerUpdate) any {
 // (see Var.sourcesState) may differ from st, a state that resolve
 // returned for an update that leaves the override layer of e unchanged.
 // It does if st has a pending value, or if the override layer of e is
-// not the one a restart gives. It calls no WithEqual function, so the
-// states may still hold the same value. Set.mu or Set.updateMu must be
+// not the one a restart gives. It compares no values, so the states may
+// still hold the same value. Set.mu or Set.updateMu must be
 // held.
 func restartDiffers(e entry, st any) bool {
 	return e.head(st).pending ||
@@ -1411,7 +1304,7 @@ func (v *Var[T]) state() any { return v.loadState() }
 // head returns what a Set reads of st, a *state[T], other than its value.
 func (v *Var[T]) head(st any) stateHead {
 	s := st.(*state[T])
-	return stateHead{source: s.source, origin: s.origin, version: s.version, early: s.early, pending: s.pending != nil}
+	return stateHead{source: s.source, origin: s.origin, version: s.version, pending: s.pending != nil}
 }
 
 // observed implements Observable.
@@ -1422,20 +1315,28 @@ func (v *Var[T]) observed() (*Set, []int) {
 	return v.set, []int{v.index}
 }
 
-// text returns value, a value of src at origin, as text for the logs of
-// an update, or "[redacted]" if v is secret. The panic of a marshaler of
-// value (see formatText) is recovered, as the update is applied: the
-// text is then a placeholder, and the error of the panic is returned for
-// the caller to report.
-func (v *Var[T]) text(value T, src Source, origin string) (string, error) {
+// logValue returns value, a value of v, for the log record of an update:
+// "[redacted]" if v is secret, and otherwise a slog.LogValuer that formats
+// it as text (see formatText) only when the handler of the logger
+// resolves it. slog.Value.Resolve recovers the panic of a marshaler of
+// value, and the record shows slog's text of the panic in its place.
+func (v *Var[T]) logValue(value T) any {
 	if v.secret {
-		return "[redacted]", nil
+		return "[redacted]"
 	}
-	var text string
-	if p := catch(PanicMarshal, func() { text = formatText(value, v.isText, v.set.yamlOptions()) }); p != nil {
-		return "[marshaler panicked]", newError(v.key, src, origin, p)
-	}
-	return text, nil
+	return valueText[T]{v: v, value: value}
+}
+
+// A valueText is a value of a var in a log record (see Var.logValue).
+type valueText[T any] struct {
+	v     *Var[T]
+	value T
+}
+
+// LogValue implements slog.LogValuer: it returns the value as text, as
+// formatText writes it.
+func (t valueText[T]) LogValue() slog.Value {
+	return slog.StringValue(formatText(t.value, t.v.isText, t.v.set.yamlOptions()))
 }
 
 // overrideText returns value, a value of the var, as the text of a
@@ -1447,14 +1348,13 @@ func (v *Var[T]) overrideText(value any) (string, error) {
 	return revealedText(t, v.isText, v.set.yamlOptions())
 }
 
-// logChange logs c, a change of v, and returns the panic of a marshaler
-// of the value (see text). A change of origin alone within the files, as
-// when a value moves to another line, and a restart no longer required
-// are trace records. It formats nothing for a level that the logger does
-// not enable, such as Info for the default logger (see defaultHandler),
-// so their marshalers do not run either. Set.mu must not be held, as the
-// logger is user code.
-func (v *Var[T]) logChange(l *slog.Logger, c stateChange) error {
+// logChange logs c, a change of v, with its value as logValue gives it.
+// A change of origin alone within the files, as when a value moves to
+// another line, and a restart no longer required are trace records. It
+// formats nothing for a level that the logger does not enable, such as
+// Info for the default logger (see defaultHandler), so their marshalers
+// do not run either. Set.mu must not be held, as the logger is user code.
+func (v *Var[T]) logChange(l *slog.Logger, c stateChange) {
 	ctx := context.Background()
 	s, prev := c.st.(*state[T]), c.prev.(*state[T])
 	switch c.kind {
@@ -1464,38 +1364,31 @@ func (v *Var[T]) logChange(l *slog.Logger, c stateChange) error {
 			level = LevelTrace
 		}
 		if l.Enabled(ctx, level) {
-			l.Log(ctx, level, "midflight: source changed", v.changeAttrs(s, "", false)...)
+			l.Log(ctx, level, "midflight: source changed", v.changeAttrs(s, false)...)
 		}
 	case restartChange:
-		if !l.Enabled(ctx, slog.LevelWarn) {
-			return nil
+		if l.Enabled(ctx, slog.LevelWarn) {
+			p := s.pending
+			l.Warn("midflight: value changed, restart required", "key", v.key, "value", v.logValue(p.value), "source", p.source, "origin", p.origin)
 		}
-		p := s.pending
-		text, err := v.text(p.value, p.source, p.origin)
-		l.Warn("midflight: value changed, restart required", "key", v.key, "value", text, "source", p.source, "origin", p.origin)
-		return err
 	case restartCleared:
 		if l.Enabled(ctx, LevelTrace) {
 			l.Log(ctx, LevelTrace, "midflight: restart no longer required", "key", v.key, "source", s.source, "origin", s.origin)
 		}
 	default:
-		if !l.Enabled(ctx, slog.LevelInfo) {
-			return nil
+		if l.Enabled(ctx, slog.LevelInfo) {
+			l.Info("midflight: value changed", v.changeAttrs(s, true)...)
 		}
-		text, err := v.text(s.value, s.source, s.origin)
-		l.Info("midflight: value changed", v.changeAttrs(s, text, true)...)
-		return err
 	}
-	return nil
 }
 
 // changeAttrs returns the attributes of the log record of the change of v
-// to s: its key, its value as text if withValue, its source and origin,
-// and who cleared an override, if the change comes from a clear.
-func (v *Var[T]) changeAttrs(s *state[T], text string, withValue bool) []any {
+// to s: its key, its value (see logValue) if withValue, its source and
+// origin, and who cleared an override, if the change comes from a clear.
+func (v *Var[T]) changeAttrs(s *state[T], withValue bool) []any {
 	attrs := []any{"key", v.key}
 	if withValue {
-		attrs = append(attrs, "value", text)
+		attrs = append(attrs, "value", v.logValue(s.value))
 	}
 	attrs = append(attrs, "source", s.source, "origin", s.origin)
 	if s.cleared != "" {
@@ -1504,19 +1397,16 @@ func (v *Var[T]) changeAttrs(s *state[T], text string, withValue bool) []any {
 	return attrs
 }
 
-// logHidden logs h, a value of a source of v hidden by a higher one, and
-// returns the panic of a marshaler of the value (see text). Like
-// logChange, it formats nothing if the logger does not enable Info.
-// Set.mu must not be held.
-func (v *Var[T]) logHidden(l *slog.Logger, h hiddenValue) error {
+// logHidden logs h, a value of a source of v hidden by a higher one, with
+// its value as logValue gives it. Like logChange, it formats nothing if
+// the logger does not enable Info. Set.mu must not be held.
+func (v *Var[T]) logHidden(l *slog.Logger, h hiddenValue) {
 	if !l.Enabled(context.Background(), slog.LevelInfo) {
-		return nil
+		return
 	}
 	value, _ := h.value.(T)
-	text, err := v.text(value, h.src, h.origin)
-	l.Info("midflight: hidden value changed", "key", v.key, "value", text, "source", h.src, "origin", h.origin,
+	l.Info("midflight: hidden value changed", "key", v.key, "value", v.logValue(value), "source", h.src, "origin", h.origin,
 		"hidden_by", h.by, "hidden_by_origin", h.byOrigin)
-	return err
 }
 
 // appendObservers appends the observers of v to list, for the delivery
@@ -1529,13 +1419,8 @@ func (v *Var[T]) appendObservers(list []deliverer) []deliverer {
 	return list
 }
 
-// equal is equalWith without WithEqual functions.
-func equal[T any](a, b T) bool { return equalWith(nil, a, b) }
-
-// equalWith reports whether two values of a var are the same. It uses the
-// WithEqual functions in funcs (nil for none) wherever their types are in
-// the values, and otherwise compares as reflect.DeepEqual does, except
-// for:
+// equal reports whether two values of a var are the same, as
+// reflect.DeepEqual finds them, except for:
 //
 //   - a time.Time, compared with its Equal method;
 //   - a float64 or float32 NaN, equal to NaN, so that setting it again is
@@ -1543,15 +1428,11 @@ func equal[T any](a, b T) bool { return equalWith(nil, a, b) }
 //     reflect.DeepEqual does, which never finds it equal);
 //   - two Redacted, compared by the values they hold, with these rules.
 //
-// It calls no other method of the values.
-func equalWith[T any](funcs *valueFuncs, a, b T) bool {
-	funcs = funcs.orNone()
-	if len(funcs.equals) > 0 {
-		if e, ok := funcs.equals[reflect.TypeFor[T]()]; ok {
-			return equalBy(e, a, b)
-		}
-	}
-	switch x := any(&a).(type) { // the type T itself, not a dynamic type in an interface T
+// For an interface type T, such as that of the Var[any] of a field bound
+// from its tag (see Var.typ), the rules apply to the values held. It
+// calls no other method of the values.
+func equal[T any](a, b T) bool {
+	switch x := any(&a).(type) { // the type T itself, without converting a and b to interfaces
 	case *float64:
 		y := *any(&b).(*float64)
 		return *x == y || *x != *x && y != y
@@ -1561,220 +1442,24 @@ func equalWith[T any](funcs *valueFuncs, a, b T) bool {
 	case *time.Time:
 		return x.Equal(*any(&b).(*time.Time))
 	}
-	x := any(a) // once, for both, as each conversion of a string or a slice allocates
-	if r, ok := asRedacted(x); ok {
-		return r.equalTo(b, funcs)
-	}
-	if funcs.reachesEqual(reflect.TypeFor[T]()) {
-		return deepEqualOf(funcs, a, b)
-	}
-	return reflect.DeepEqual(x, b)
+	return equalValues(any(a), any(b))
 }
 
-// equalBy reports whether a and b are equal for e, the WithEqual function
-// for T (see equalFn.compare). It takes a and b by value, as deepEqualOf
-// does, so that only its calls move them to the heap.
-func equalBy[T any](e equalFn, a, b T) bool {
-	if e.nilable {
-		x, y := reflect.ValueOf(&a).Elem(), reflect.ValueOf(&b).Elem()
-		if x.IsNil() || y.IsNil() {
-			return x.IsNil() && y.IsNil()
-		}
+// equalValues is equal for the values that a and b hold.
+func equalValues(a, b any) bool {
+	switch x := a.(type) {
+	case float64:
+		y, ok := b.(float64)
+		return ok && (x == y || x != x && y != y)
+	case float32:
+		y, ok := b.(float32)
+		return ok && (x == y || x != x && y != y)
+	case time.Time:
+		y, ok := b.(time.Time)
+		return ok && x.Equal(y)
 	}
-	return e.fn.(func(T, T) bool)(a, b)
-}
-
-// deepEqualOf is deepEqual for a and b.
-func deepEqualOf[T any](funcs *valueFuncs, a, b T) bool {
-	return funcs.deepEqual(reflect.ValueOf(&a).Elem(), reflect.ValueOf(&b).Elem(), true, make(map[visit]bool))
-}
-
-// equalValues is equalWith for the values a and b of type t, held in
-// interfaces, for a var bound from a struct tag (see Var.typ).
-func (r *valueFuncs) equalValues(t reflect.Type, a, b any) bool {
-	r = r.orNone()
-	if e, ok := r.equals[t]; ok && t.Kind() != reflect.Interface {
-		x, y := reflect.ValueOf(a), reflect.ValueOf(b)
-		if !x.IsValid() {
-			x = reflect.Zero(t)
-		}
-		if !y.IsValid() {
-			y = reflect.Zero(t)
-		}
-		return e.compare(x, y)
-	}
-	switch t {
-	case float64Type:
-		x, y := a.(float64), b.(float64)
-		return x == y || x != x && y != y
-	case float32Type:
-		x, y := a.(float32), b.(float32)
-		return x == y || x != x && y != y
-	case timeType:
-		x, _ := a.(time.Time)
-		y, _ := b.(time.Time)
-		return x.Equal(y)
-	}
-	if red, ok := asRedacted(a); ok {
-		return red.equalTo(b, r)
-	}
-	if r.reachesEqual(t) {
-		return r.deepEqual(reflect.ValueOf(a), reflect.ValueOf(b), true, make(map[visit]bool))
+	if r, ok := asRedacted(a); ok {
+		return r.equalTo(b)
 	}
 	return reflect.DeepEqual(a, b)
 }
-
-// reachesEqual reports whether a value of type t may hold, in its
-// exported structure, a value whose type has a WithEqual function in r,
-// which reflect.DeepEqual would not call. It looks at t itself, the
-// elements of pointers, slices, arrays and maps, the exported fields of
-// structs, and the value held by a Redacted; any interface may hold such
-// a value. Each type is looked at once (r.equalReach caches the answers).
-func (r *valueFuncs) reachesEqual(t reflect.Type) bool {
-	if len(r.equals) == 0 {
-		return false
-	}
-	if reach, ok := r.equalReach.Load(t); ok {
-		return reach.(bool)
-	}
-	reach := r.findEqual(t, map[reflect.Type]bool{})
-	r.equalReach.Store(t, reach)
-	return reach
-}
-
-// findEqual is reachesEqual without its cache. visited holds the types
-// looked at.
-func (r *valueFuncs) findEqual(t reflect.Type, visited map[reflect.Type]bool) bool {
-	if visited[t] {
-		return false
-	}
-	visited[t] = true
-	if _, ok := r.equals[t]; ok {
-		return true
-	}
-	if e := redactedElem(t); e != nil {
-		return r.findEqual(e, visited)
-	}
-	switch t.Kind() {
-	case reflect.Interface:
-		return true
-	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		return r.findEqual(t.Elem(), visited)
-	case reflect.Struct:
-		for i := range t.NumField() {
-			if f := t.Field(i); f.IsExported() && r.findEqual(f.Type, visited) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// A visit is a comparison that deepEqual has started, of the pointers,
-// slices or maps a and b (a <= b) of type t, so that a value that holds
-// itself is compared once.
-type visit struct {
-	a, b uintptr
-	t    reflect.Type
-}
-
-// deepEqual reports whether x and y are deeply equal, as
-// reflect.DeepEqual does, and must stay in step with it. Where funcs is
-// true, it compares the values of a type with a WithEqual function in r
-// with that function (see equalFn.compare), and two Redacted by the
-// values they hold, with the rules of equalWith. funcs is false in the
-// unexported fields of structs, whose values cannot be passed to a
-// function: they are compared as reflect.DeepEqual compares them.
-// visited holds the comparisons started.
-func (r *valueFuncs) deepEqual(x, y reflect.Value, funcs bool, visited map[visit]bool) bool {
-	if !x.IsValid() || !y.IsValid() {
-		return x.IsValid() == y.IsValid()
-	}
-	t := x.Type()
-	if t != y.Type() {
-		return false
-	}
-	if funcs {
-		if e, ok := r.equals[t]; ok {
-			return e.compare(x, y)
-		}
-		if redactedElem(t) != nil {
-			red, _ := asRedacted(x.Interface())
-			return red.equalTo(y.Interface(), r)
-		}
-	}
-	switch x.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Map:
-		if x.IsNil() || y.IsNil() {
-			return x.IsNil() == y.IsNil()
-		}
-		if x.Kind() != reflect.Pointer && x.Len() != y.Len() {
-			return false
-		}
-		a, b := x.Pointer(), y.Pointer()
-		if a == b {
-			return true
-		}
-		if a > b {
-			a, b = b, a
-		}
-		if visited[visit{a, b, t}] {
-			return true
-		}
-		visited[visit{a, b, t}] = true
-	}
-	switch x.Kind() {
-	case reflect.Array, reflect.Slice:
-		for i := range x.Len() {
-			if !r.deepEqual(x.Index(i), y.Index(i), funcs, visited) {
-				return false
-			}
-		}
-		return true
-	case reflect.Interface:
-		if x.IsNil() || y.IsNil() {
-			return x.IsNil() == y.IsNil()
-		}
-		return r.deepEqual(x.Elem(), y.Elem(), funcs, visited)
-	case reflect.Pointer:
-		return r.deepEqual(x.Elem(), y.Elem(), funcs, visited)
-	case reflect.Struct:
-		for i := range x.NumField() {
-			if !r.deepEqual(x.Field(i), y.Field(i), funcs && t.Field(i).IsExported(), visited) {
-				return false
-			}
-		}
-		return true
-	case reflect.Map:
-		for it := x.MapRange(); it.Next(); {
-			v := y.MapIndex(it.Key())
-			if !v.IsValid() || !r.deepEqual(it.Value(), v, funcs, visited) {
-				return false
-			}
-		}
-		return true
-	case reflect.Func:
-		return x.IsNil() && y.IsNil()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return x.Int() == y.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return x.Uint() == y.Uint()
-	case reflect.Float32, reflect.Float64:
-		return x.Float() == y.Float()
-	case reflect.Complex64, reflect.Complex128:
-		return x.Complex() == y.Complex()
-	case reflect.Bool:
-		return x.Bool() == y.Bool()
-	case reflect.String:
-		return x.String() == y.String()
-	case reflect.Chan, reflect.UnsafePointer:
-		return x.Pointer() == y.Pointer()
-	}
-	return false
-}
-
-var (
-	float64Type = reflect.TypeFor[float64]()
-	float32Type = reflect.TypeFor[float32]()
-	timeType    = reflect.TypeFor[time.Time]()
-)

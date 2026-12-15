@@ -5,7 +5,9 @@ package yamltext
 
 import (
 	"encoding/binary"
+	"errors"
 	"math/bits"
+	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -888,6 +890,16 @@ func (p *parser) tagPrefix(handle []byte) (string, bool) {
 // tagHandle is a tag handle declared by a %TAG directive.
 type tagHandle struct{ handle, prefix string }
 
+// maxTagDirectives bounds the %TAG directives of a document. A directive
+// scans the handles declared before it, and a tag shorthand those of its
+// document, which is cheap for so few; without the bound, a document of
+// directives would take time quadratic in its size.
+const maxTagDirectives = 64
+
+// errTagDirectives is reported at the first %TAG directive of a document
+// beyond maxTagDirectives.
+var errTagDirectives = errors.New("too many %TAG directives (at most " + strconv.Itoa(maxTagDirectives) + " per document)")
+
 // maxInterned bounds the number of distinct tags and anchors a parser
 // keeps, so that hostile input cannot grow memory without bound.
 const maxInterned = 256
@@ -972,6 +984,9 @@ func (p *parser) directive() error {
 		i = k
 	case "TAG":
 		// [88] ns-tag-directive
+		if len(p.handles) == maxTagDirectives {
+			return p.errorAt(start, errTagDirectives)
+		}
 		i = skipWhite(p.buf, i)
 		h := i
 		if p.at(h) != '!' {

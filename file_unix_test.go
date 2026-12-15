@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,8 +21,7 @@ import (
 )
 
 // TestNamedPipe checks that a named pipe that replaces a config file after
-// Init is rejected without blocking, as only Init reads pipes, and that
-// the file systems of WithFS and the files of EnvFile never read them.
+// Init is rejected without blocking, as only the first read reads pipes.
 // Before, a named pipe blocked Init, Reload and the shutdown of Run,
 // because reading it waits for a writer.
 func TestNamedPipe(t *testing.T) {
@@ -55,16 +55,6 @@ func TestNamedPipe(t *testing.T) {
 	if st := s.Status(); st.OK() {
 		t.Errorf("status %+v", st)
 	}
-
-	// The file system of WithFS may open a named pipe in blocking mode.
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s = New(WithFS(os.DirFS(dir)), WithFiles("fifo"), WithLogger(discard))
-	wantError(t, within(t, "Init", func() error { return s.Init(t.Context()) }), "midflight: fifo: not a regular file")
-	s = New(WithEnvPrefix("APP"), WithLookupEnv(mapEnv(map[string]string{"APP_TOKEN_FILE": fifo})), WithLogger(discard))
-	s.Define("token", "", "", EnvFile())
-	wantError(t, within(t, "Init", func() error { return s.Init(t.Context()) }), fifo+": not a regular file")
 }
 
 // within returns the result of fn, and fails the test if fn takes more
@@ -203,48 +193,6 @@ func TestPipeLimits(t *testing.T) {
 	}
 }
 
-// TestPipeCanceledRead checks that a pipe whose first read was stopped by
-// the context of Init is not opened again by the next read, which would
-// race the abandoned read for its content. The abandoned read goes on, and
-// the next read waits for it and gets its outcome, as does every later
-// read: the content written once Init stopped, or, without a size limit,
-// where the abandoned read stops at once, an error that says so. Before,
-// the next read opened the pipe again and got what the abandoned read had
-// not taken, here nothing.
-func TestPipeCanceledRead(t *testing.T) {
-	t.Parallel()
-	for _, limit := range []int64{0, -1} {
-		t.Run(fmt.Sprint("limit ", limit), func(t *testing.T) {
-			t.Parallel()
-			path, _, w := pipePath(t)
-			var rec recorder
-			s := New(WithFiles(path), WithMaxFileSize(limit), WithLogger(discard), WithMetricsHooks(rec.metrics()))
-			n := s.Define("n", 0, "")
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			if err := within(t, "Init", func() error { return s.Init(ctx) }); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Init: %v, want the error of its context", err)
-			}
-			if _, err := w.WriteString("n: 1\n"); err != nil {
-				t.Fatal(err)
-			}
-			w.Close()
-			for i := range 2 {
-				err := within(t, "Reload", func() error { return s.Reload(t.Context()) })
-				if limit < 0 {
-					wantError(t, err, "midflight: "+path+": read stopped by a cancelled Init or Reload, and a pipe or device is read once")
-					wantValue(t, n, 0, SourceDefault)
-					continue
-				}
-				if err != nil {
-					t.Fatalf("Reload %d: %v", i, err)
-				}
-				wantValue(t, n, 1, SourceFile)
-			}
-		})
-	}
-}
-
 // mkfifo returns the path of a new named pipe.
 func mkfifo(t *testing.T) string {
 	t.Helper()
@@ -303,13 +251,13 @@ func wantWritten(t *testing.T, wrote <-chan error) {
 // pipe: one that opens it after a delay, as in mkfifo f; (sleep 1; echo
 // 'n: 1' > f) & app -config f, with or without a size limit and whether
 // the context of Init can be done or not; one that waited for a reader
-// before Init, whose content Init starts to read before it waits; and one
-// that writes nothing, which gives an empty file. The content is larger
-// than the probe of waitWriter. Before, a named pipe with no writer read
-// as empty at once, and Init started on the defaults with no warning.
+// before Init; and one that writes nothing, which gives an empty file. A
+// reload keeps the content without waiting for another writer. Before, a
+// named pipe with no writer read as empty at once, and Init started on the
+// defaults with no warning.
 func TestNamedPipeWriter(t *testing.T) {
 	t.Parallel()
-	content := "n: 1\n# " + strings.Repeat("x", 2*probeSize) + "\nm: 2\n"
+	content := "n: 1\n# " + strings.Repeat("x", 2048) + "\nm: 2\n" // more than one read
 	for _, tt := range []struct {
 		name    string
 		delay   time.Duration
@@ -320,23 +268,20 @@ func TestNamedPipeWriter(t *testing.T) {
 		{"late writer", 200 * time.Millisecond, 0, (*testing.T).Context, content},
 		{"late writer, no limit", 200 * time.Millisecond, -1, (*testing.T).Context, content},
 		{"late writer, context never done", 200 * time.Millisecond, 0, func(*testing.T) context.Context { return context.Background() }, content},
-		{"writer first", -1, 0, (*testing.T).Context, content},
-		{"writer first, no limit", -1, -1, (*testing.T).Context, content},
+		{"writer first", 0, 0, (*testing.T).Context, content},
+		{"writer first, no limit", 0, -1, (*testing.T).Context, content},
 		{"empty writer", 100 * time.Millisecond, 0, (*testing.T).Context, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			fifo := mkfifo(t)
-			var wrote <-chan error
-			if tt.delay < 0 { // the writer waits for a reader in its open
-				wrote = writeFIFO(t, fifo, tt.content, 0)
-				time.Sleep(50 * time.Millisecond)
-			} else {
-				wrote = writeFIFO(t, fifo, tt.content, tt.delay)
-			}
 			s := New(WithFiles(fifo), WithMaxFileSize(tt.limit), WithLogger(discard))
 			n, m := s.Define("n", 7, ""), s.Define("m", 8, "")
-			start := time.Now()
+			start := time.Now() // before the writer starts its delay
+			wrote := writeFIFO(t, fifo, tt.content, tt.delay)
+			if tt.delay == 0 {
+				time.Sleep(20 * time.Millisecond) // most likely in its open, waiting for a reader
+			}
 			if err := within(t, "Init", func() error { return s.Init(tt.ctx(t)) }); err != nil {
 				t.Fatal(err)
 			}
@@ -359,43 +304,113 @@ func TestNamedPipeWriter(t *testing.T) {
 }
 
 // TestNamedPipeNoWriter checks that Init stops at its context while it
-// waits for the writer of a named pipe that none opens, and that its read
-// then ends at once rather than stay in the open: the pipe has no reader
-// left, and the next read opens it again and waits for its writer.
+// waits for the writer of a named pipe that none opens, and that the next
+// read opens the pipe again and gets what a writer then writes. The open
+// that Init abandoned stays until a writer opens the pipe, then closes it
+// without reading.
 func TestNamedPipeNoWriter(t *testing.T) {
 	t.Parallel()
 	fifo := mkfifo(t)
 	s := New(WithFiles(fifo), WithLogger(discard))
 	n := s.Define("n", 7, "")
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if err := within(t, "Init", func() error { return s.Init(ctx) }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Init: %v, want the error of its context", err)
 	}
 	wantValue(t, n, 7, SourceDefault)
-	r := s.files[0].pending
-	if r == nil {
-		t.Fatal("no pending read")
-	}
-	select {
-	case <-r.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the abandoned read stays in the open of the pipe")
-	}
-	if r.state.once || r.err == nil {
-		t.Errorf("abandoned read: once %v, err %v", r.state.once, r.err)
-	}
-	// No reader is left: a writer that does not wait finds none.
-	if fd, err := syscall.Open(fifo, syscall.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-		syscall.Close(fd)
-		t.Error("the pipe still has a reader")
-	} else if !errors.Is(err, syscall.ENXIO) {
-		t.Errorf("open for writing: %v, want ENXIO", err)
-	}
-	wrote := writeFIFO(t, fifo, "n: 1\n", 100*time.Millisecond)
+	wakeReaders(t, fifo)
+	wrote := writeFIFO(t, fifo, "n: 1\n", 0) // waits for the reader of Reload
 	if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
 		t.Fatal(err)
 	}
 	wantWritten(t, wrote)
 	wantValue(t, n, 1, SourceFile)
+}
+
+// wakeReaders opens the named pipe fifo for writing without waiting, and
+// closes it at once, until no reader has it open. Like a writer that
+// writes nothing, it wakes the opens that wait for a writer; the test
+// expects their reads to close the pipe then, as their context is done.
+func wakeReaders(t *testing.T, fifo string) {
+	t.Helper()
+	woke := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		fd, err := syscall.Open(fifo, syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
+		switch {
+		case err == nil:
+			syscall.Close(fd)
+			woke = true
+		case !errors.Is(err, syscall.ENXIO): // ENXIO: no reader
+			t.Fatalf("open for writing: %v", err)
+		case woke:
+			return
+		}
+	}
+	t.Fatalf("the pipe has no reader to wake, or keeps one (woke %v)", woke)
+}
+
+// TestNamedPipeAbandonedOpen checks that a read whose context is done
+// once its open of a named pipe returns closes the pipe unread. So the
+// open of a pipe that a cancelled Init abandoned, and that a writer wakes
+// while the next read waits too, leaves the writer's content whole to
+// that read.
+func TestNamedPipeAbandonedOpen(t *testing.T) {
+	t.Parallel()
+	fifo := mkfifo(t)
+	keep, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0) // the next read
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keep.Close()
+	w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString("n: 1\n"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if r := readPath(ctx, nil, fifo, 0, true); !errors.Is(r.err, context.Canceled) || r.once || r.data != nil {
+		t.Errorf("read with its context done: %+v", r)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(keep); err != nil || string(data) != "n: 1\n" {
+		t.Errorf("the next read got %q, %v", data, err)
+	}
+}
+
+// TestPipeFSAndEnvFile checks that the files of WithFS and of EnvFile may
+// be pipes too: a named pipe in os.DirFS is read once, by Init, whose
+// content a reload keeps without waiting for another writer, and NAME_FILE
+// may name a pipe, as in NAME_FILE=<(...). Before, both were errors ("not
+// a regular file").
+func TestPipeFSAndEnvFile(t *testing.T) {
+	t.Parallel()
+	fifo := mkfifo(t)
+	wrote := writeFIFO(t, fifo, "n: 1\n", 0)
+	s := New(WithFS(os.DirFS(filepath.Dir(fifo))), WithFiles(filepath.Base(fifo)), WithLogger(discard))
+	n := s.Define("n", 7, "", Dynamic())
+	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+		t.Fatal(err)
+	}
+	wantWritten(t, wrote)
+	wantValue(t, n, 1, SourceFile)
+	if err := within(t, "Reload", func() error { return s.Reload(t.Context()) }); err != nil {
+		t.Fatal(err)
+	}
+	wantValue(t, n, 1, SourceFile)
+
+	fifo = mkfifo(t)
+	wrote = writeFIFO(t, fifo, "t0ken\n", 0)
+	s = New(WithEnvPrefix("APP"), WithLookupEnv(mapEnv(map[string]string{"APP_TOKEN_FILE": fifo})), WithLogger(discard))
+	token := s.Define("token", "", "", Secret(), EnvFile())
+	if err := within(t, "Init", func() error { return s.Init(t.Context()) }); err != nil {
+		t.Fatal(err)
+	}
+	wantWritten(t, wrote)
+	wantValue(t, token, "t0ken", SourceEnv)
 }

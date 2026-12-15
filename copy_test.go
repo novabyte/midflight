@@ -8,10 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
-	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -330,156 +328,7 @@ func TestCopyQuickPaths(t *testing.T) {
 	}
 }
 
-// bag holds its items in unexported fields that only its Clone method
-// copies.
-type bag struct {
-	items []string
-	index map[string]int
-}
-
-func newBag(items ...string) bag {
-	b := bag{items: items, index: make(map[string]int)}
-	for i, item := range items {
-		b.index[item] = i
-	}
-	return b
-}
-
-func (b bag) Clone() bag {
-	return bag{items: slices.Clone(b.items), index: maps.Clone(b.index)}
-}
-
-// change changes b in place, as a reader sharing state with the var would.
-func (b bag) change() {
-	b.items[0] = "changed"
-	b.index["changed"] = 0
-}
-
-func (b bag) String() string { return fmt.Sprint(b.items, len(b.index)) }
-
-// ptrBag has a Clone method with a pointer receiver. It copies only a
-// *ptrBag, as the method set of ptrBag does not include it.
-type ptrBag struct{ items []string }
-
-func (b *ptrBag) Clone() *ptrBag { return &ptrBag{items: slices.Clone(b.items)} }
-
-// tree holds itself.
-type tree struct {
-	Name string
-	Kids []tree
-	Next map[string]*tree
-}
-
-// TestWithClone checks that a type given to WithClone is copied with its
-// function at any depth (var, field, element, map value, pointer,
-// interface), so its unexported state is shared neither with readers nor
-// with callers of Define and Override. Nil values skip the function.
-func TestWithClone(t *testing.T) {
-	t.Parallel()
-	type holder struct {
-		Bag  bag
-		Bags map[string]bag
-		List []bag
-		Ptr  *ptrBag
-		Any  any
-		Hdr  http.Header
-	}
-	s := New(WithLogger(discard), WithClone(bag.Clone), WithClone((*ptrBag).Clone),
-		WithClone((*tls.Config).Clone), WithClone((*x509.CertPool).Clone))
-	def := newBag("a")
-	b := s.Define("bag", def, "", Dynamic())
-	h := s.Define("holder", holder{Bag: newBag("a"), Bags: map[string]bag{"k": newBag("a")}, List: []bag{newBag("a")},
-		Ptr: &ptrBag{items: []string{"a"}}, Any: newBag("a"), Hdr: http.Header{"A": {"1"}}}, "")
-	conf := s.Define("tls", &tls.Config{ServerName: "a"}, "", Dynamic())
-	pool := s.Define("pool", x509.NewCertPool(), "")
-	noPool := s.Define("nopool", (*x509.CertPool)(nil), "") // Clone panics on nil
-	hdr := s.Define("header", http.Header{"A": {"1"}}, "")  // a map: copied without its Clone method
-	tr := s.Define("tree", tree{Name: "root", Kids: []tree{{Name: "kid"}}, Next: map[string]*tree{"n": {Name: "next"}}}, "")
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	def.change()
-	b.Load().change()
-	b.In(s.Snapshot()).change()
-	b.Info().Value.(bag).change()
-	if got := b.Load().String(); got != "[a] 1" {
-		t.Errorf("bag = %s, want [a] 1", got)
-	}
-
-	hv := h.Load()
-	hv.Bag.change()
-	hv.Bags["k"].change()
-	hv.List[0].change()
-	hv.Ptr.items[0] = "changed"
-	hv.Any.(bag).change()
-	hv.Hdr["A"][0] = "changed"
-	hv = h.Load()
-	if got := fmt.Sprint(hv.Bag, hv.Bags["k"], hv.List[0], hv.Ptr.items, hv.Any, hv.Hdr["A"]); got != "[a] 1 [a] 1 [a] 1 [a] [a] 1 [1]" {
-		t.Errorf("holder = %s", got)
-	}
-
-	// The Clone method of tls.Config is shallow, so its slices are shared:
-	// the method decides.
-	c := conf.Load()
-	c.ServerName = "b"
-	if c := conf.Load(); c.ServerName != "a" {
-		t.Errorf("tls = %q", c.ServerName)
-	}
-	given := &tls.Config{ServerName: "o"}
-	if err := conf.Override(t.Context(), given, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	given.ServerName = "changed"
-	if c := conf.Load(); c == given || c.ServerName != "o" {
-		t.Errorf("tls after changing the value given to Override = %q", c.ServerName)
-	}
-
-	p := pool.Load()
-	p.AddCert(&x509.Certificate{Raw: []byte("cert")})
-	if pool.Load().Equal(p) || !pool.Load().Equal(x509.NewCertPool()) {
-		t.Error("the pool read shares its certificates with the var")
-	}
-	if noPool.Load() != nil {
-		t.Error("a nil pool is not copied as nil")
-	}
-
-	hdr.Load()["A"][0] = "changed"
-	hdr.Load().Set("B", "2")
-	if got := hdr.Load(); !reflect.DeepEqual(got, http.Header{"A": {"1"}}) {
-		t.Errorf("header = %v", got)
-	}
-
-	tv := tr.Load()
-	tv.Kids[0].Name, tv.Next["n"].Name = "changed", "changed"
-	if tv := tr.Load(); tv.Kids[0].Name != "kid" || tv.Next["n"].Name != "next" {
-		t.Errorf("tree = %+v", tv)
-	}
-
-	for _, tt := range []struct {
-		t    reflect.Type
-		want bool
-	}{
-		{reflect.TypeFor[bag](), true},
-		{reflect.TypeFor[struct{ B bag }](), true},
-		{reflect.TypeFor[struct{ b bag }](), false}, // unexported fields are copied as they are
-		{reflect.TypeFor[[2]bag](), true},
-		{reflect.TypeFor[ptrBag](), false},
-		{reflect.TypeFor[*ptrBag](), true},
-		{reflect.TypeFor[struct{ n int }](), false},
-		{reflect.TypeFor[time.Time](), false},
-		{reflect.TypeFor[tree](), true},
-	} {
-		if got := s.funcs.needsCopy(tt.t); got != tt.want {
-			t.Errorf("needsCopy(%v) = %v, want %v", tt.t, got, tt.want)
-		}
-	}
-	if cloneHazard(reflect.TypeFor[ptrBag]()) || !cloneHazard(reflect.TypeFor[*ptrBag]()) {
-		t.Error("the Clone method of *ptrBag is used for ptrBag")
-	}
-}
-
-// counted has Clone and Equal methods that count their calls. It has no
-// unexported fields, so a var may hold it without WithClone.
+// counted has Clone and Equal methods that count their calls.
 type counted struct{ Items []string }
 
 var countedCalls atomic.Int64
@@ -495,9 +344,9 @@ func (c counted) Equal(d counted) bool {
 }
 
 // TestNoMethodCalls checks that the Set calls no Clone or Equal method of a
-// value, at the top or nested, unless given with WithClone or WithEqual.
-// Before these options it called the methods it found. Values are copied
-// by their exported structure and compared as reflect.DeepEqual does.
+// value, at the top or nested: values are copied by their exported
+// structure and compared as reflect.DeepEqual does. Before, it called the
+// methods it found.
 func TestNoMethodCalls(t *testing.T) {
 	t.Parallel()
 	type holder struct {
@@ -528,91 +377,54 @@ func TestNoMethodCalls(t *testing.T) {
 	if n := countedCalls.Load() - before; n != 0 {
 		t.Errorf("%d calls of the methods of counted", n)
 	}
-	if s.funcs != nil {
-		t.Error("a Set without WithClone or WithEqual has functions")
-	}
 }
 
-// caseless is a string that a WithEqual function compares ignoring case.
-type caseless string
+// tlsCfg holds a *tls.Config that the program sets, tagged yaml:"-", and
+// a pool in an unexported field, next to settings.
+type tlsCfg struct {
+	Addr  string         `usage:"address"`
+	Hosts []string       `usage:"hosts"`
+	Tags  map[string]int `usage:"tags"`
+	TLS   *tls.Config    `yaml:"-"`
+	pool  *x509.CertPool
+}
 
-// TestWithEqual checks that a WithEqual function decides whether an update
-// changes a value, wherever its type appears (var, field, element, map
-// value, pointer, interface). Nil values skip it, and the last function
-// given for a type wins.
-func TestWithEqual(t *testing.T) {
+// TestCopySharesSkippedFields checks that the copy of a read shares the
+// values of the fields tagged yaml:"-" and of unexported fields, such as
+// a *tls.Config that the program sets, and copies the other slices, maps
+// and pointers. Define and Bind take these types, and a *tls.Config, which
+// has a Clone method and unexported fields, without a function to copy it
+// (before, they panicked unless it was given to WithClone).
+func TestCopySharesSkippedFields(t *testing.T) {
 	t.Parallel()
-	type holder struct {
-		Name caseless
-		List []caseless
-		Tags map[string]caseless
-		Ptr  *caseless
-		Any  any
-		Opt  *caseless
-	}
-	var calls atomic.Int64
-	fold := func(a, b caseless) bool {
-		calls.Add(1)
-		return strings.EqualFold(string(a), string(b))
-	}
-	never := func(a, b caseless) bool { panic("not the last function") }
-	s := New(WithLogger(discard), WithEqual(never), WithEqual(fold),
-		WithEqual(func(a, b *caseless) bool { return fold(*a, *b) }))
-	top := s.Define("top", caseless("a"), "", Dynamic())
-	ptr := s.Define("ptr", (*caseless)(nil), "", Dynamic())
-	x := caseless("x")
-	h := s.Define("h", holder{Name: "a", List: []caseless{"a"}, Tags: map[string]caseless{"k": "a"}, Ptr: &x, Any: caseless("a")}, "", Dynamic())
+	conf, pool := &tls.Config{ServerName: "a"}, x509.NewCertPool()
+	def := tlsCfg{Addr: "a", Hosts: []string{"h"}, Tags: map[string]int{"t": 1}, TLS: conf, pool: pool}
+	s := New(WithLogger(discard))
+	v := s.Define("srv", def, "")
+	bound := def
+	g := s.Bind("grp", &bound)
+	whole := s.Define("tls", &tls.Config{ServerName: "w"}, "")
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	version := func(e entry) uint64 { return reflect.ValueOf(e.state()).Elem().FieldByName("version").Uint() }
-	vt, vp, vh := version(top), version(ptr), version(h)
-	if err := top.Override(t.Context(), "A", "admin"); err != nil {
-		t.Fatal(err)
+	reads := func() map[string]tlsCfg {
+		return map[string]tlsCfg{"Load": v.Load(), "In": v.In(s.Snapshot()), "Group.Load": g.Load(), "Group.In": g.In(s.Snapshot())}
 	}
-	X := caseless("X")
-	if err := h.Override(t.Context(), holder{Name: "A", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if version(top) != vt || version(h) != vh {
-		t.Errorf("versions %d %d, want %d %d: a value equal for the function of WithEqual changed", version(top), version(h), vt, vh)
-	}
-	if err := h.Override(t.Context(), holder{Name: "b", List: []caseless{"A"}, Tags: map[string]caseless{"k": "A"}, Ptr: &X, Any: caseless("A")}, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if version(h) == vh {
-		t.Error("a field that differs is not a change")
-	}
-	// Nil pointers are compared without the function, which would
-	// dereference them.
-	n := calls.Load()
-	if err := ptr.Override(t.Context(), nil, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if version(ptr) != vp || calls.Load() != n {
-		t.Errorf("nil pointer: version %d, want %d; %d calls", version(ptr), vp, calls.Load()-n)
-	}
-	if err := ptr.Override(t.Context(), &X, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if version(ptr) == vp {
-		t.Error("a pointer that is no longer nil is not a change")
-	}
-
-	// The comparison of nested values follows reflect.DeepEqual otherwise.
-	for _, tt := range []struct {
-		a, b holder
-		want bool
-	}{
-		{holder{List: []caseless{}}, holder{List: nil}, false},
-		{holder{Tags: map[string]caseless{"k": "a"}}, holder{Tags: map[string]caseless{"j": "a"}}, false},
-		{holder{Any: 1}, holder{Any: int64(1)}, false},
-		{holder{Any: caseless("a")}, holder{Any: "a"}, false},
-		{holder{Opt: &x}, holder{Opt: &x}, true},
-	} {
-		if got := equalWith(s.funcs, tt.a, tt.b); got != tt.want {
-			t.Errorf("equalWith(%+v, %+v) = %v, want %v", tt.a, tt.b, got, tt.want)
+	for name, got := range reads() {
+		if got.TLS != conf || got.pool != pool {
+			t.Errorf("%s: TLS %p, pool %p, want those of the default, %p and %p", name, got.TLS, got.pool, conf, pool)
 		}
+		got.Hosts[0], got.Tags["t"] = "changed", 2
+	}
+	for name, got := range reads() {
+		if got.Addr != "a" || got.Hosts[0] != "h" || got.Tags["t"] != 1 {
+			t.Errorf("%s after changing the lists of a read: %+v", name, got)
+		}
+	}
+	c := whole.Load()
+	c.ServerName = "changed"
+	if c := whole.Load(); c.ServerName != "w" {
+		t.Errorf("*tls.Config after changing a read: %q", c.ServerName)
 	}
 }
 
@@ -676,247 +488,6 @@ func TestNoChange(t *testing.T) {
 	if hosts.Load() != nil || limits.Load() != nil || !math.IsNaN(x.Load()) {
 		t.Errorf("values %#v %#v %v", hosts.Load(), limits.Load(), x.Load())
 	}
-}
-
-// panicky is a value whose Equal function, given to WithEqual, panics
-// when compared with 99.
-type panicky struct{ V int }
-
-func (p panicky) Equal(q panicky) bool {
-	if q.V == 99 {
-		panic("Equal")
-	}
-	return p.V == q.V
-}
-
-// TestEqualPanicStoresNothing checks that an update whose WithEqual
-// function panics fails with the panic and stores nothing, so the values,
-// the cached Snapshot and the observers stay consistent.
-func TestEqualPanicStoresNothing(t *testing.T) {
-	t.Parallel()
-	var r recorder
-	path := writeFile(t, "b: 1\na: {v: 1}\n")
-	s := New(WithFiles(path), WithLogger(discard), WithMetricsHooks(r.metrics()), WithEqual(panicky.Equal))
-	b := s.Define("b", 0, "", Dynamic())
-	a := s.Define("a", panicky{}, "", Dynamic())
-	if err := s.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var seen []int
-	b.Observe(context.Background(), func(c Change[int]) { seen = append(seen, c.Value) })
-	_ = s.Snapshot() // caches the Snapshot, which the failed Reload must keep
-	replaceFile(t, path, "b: 2\na: {v: 99}\n")
-	wantPanic(t, s.Reload(t.Context()), "Equal", "a", path+":2:4")
-	if b.Load() != 1 || b.In(s.Snapshot()) != 1 || a.Load() != (panicky{1}) || !slices.Equal(seen, []int{1}) {
-		t.Errorf("after the panic: b = %d, in the Snapshot %d, a = %v, observer saw %v", b.Load(), b.In(s.Snapshot()), a.Load(), seen)
-	}
-	if st := s.Status(); st.Err == nil {
-		t.Errorf("status %+v, want the panic", st)
-	}
-	wantPanic(t, a.Override(t.Context(), panicky{99}, "admin"), "Equal", "a", "admin")
-	wantPanic(t, patch(s, "a", "{v: 99}", "admin"), "Equal", "a", "admin")
-	if a.Load() != (panicky{1}) {
-		t.Errorf("a = %v after the overrides", a.Load())
-	}
-	replaceFile(t, path, "b: 2\na: {v: 2}\n")
-	if err := s.Reload(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	syncSet(t, s)
-	if b.In(s.Snapshot()) != 2 || !slices.Equal(seen, []int{1, 2}) {
-		t.Errorf("after a good reload: b = %d, observer saw %v", b.In(s.Snapshot()), seen)
-	}
-	r.wantPanics(t, "a/equal", "a/equal", "a/equal")
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if want := []string{"a/override/panic", "a/override/panic"}; !slices.Equal(r.rejected, want) {
-		t.Errorf("rejected %q, want %q", r.rejected, want)
-	}
-}
-
-// TestCloneHazard checks that Define and Bind panic, before changing
-// anything and naming the code to write, if a copy of the var reaches a
-// type with a Clone method and unexported fields not given to WithClone.
-// Copying such a value held by an interface panics too.
-func TestCloneHazard(t *testing.T) {
-	t.Parallel()
-	type (
-		withBag struct {
-			Name string
-			Bag  bag
-		}
-		withTLS struct {
-			Addr string           `usage:"address"`
-			TLS  *tls.Config      `usage:"TLS settings"`
-			Pool []*x509.CertPool `yaml:"-"`
-		}
-		hidden struct {
-			Name string
-			bag  bag // unexported: copied as it is
-		}
-	)
-	const (
-		bagAdvice = "midflight.bag has a Clone method and unexported fields; register it with " +
-			"midflight.WithClone(func(c midflight.bag) midflight.bag { return c.Clone() }) in New"
-		tlsAdvice = "*tls.Config has a Clone method and unexported fields; register it with " +
-			"midflight.WithClone(func(c *tls.Config) *tls.Config { return c.Clone() }) in New"
-		poolAdvice = "*x509.CertPool has a Clone method and unexported fields; register it with " +
-			"midflight.WithClone(func(c *x509.CertPool) *x509.CertPool { return c.Clone() }) in New"
-	)
-	s := New(WithLogger(discard))
-	for _, tt := range []struct {
-		name, want string
-		define     func()
-	}{
-		{"field", `midflight: Define("field"): ` + bagAdvice, func() { s.Define("field", withBag{}, "") }},
-		{"tls", `midflight: Define("tls"): ` + tlsAdvice, func() { s.Define("tls", &tls.Config{}, "") }},
-		{"nested", `midflight: Define("nested"): ` + poolAdvice, func() { s.Define("nested", map[string][]*x509.CertPool{}, "") }},
-		{"redacted", `midflight: Define("redacted"): ` + bagAdvice, func() { s.Define("redacted", Redact(newBag("a")), "") }},
-		{"bind", `midflight: Bind("srv"): ` + tlsAdvice, func() {
-			def := withTLS{}
-			s.Bind("srv", &def)
-		}},
-		{"interface", "midflight: " + bagAdvice, func() { s.Define("interface", any(newBag("a")), "") }},
-	} {
-		wantPanicMsg(t, tt.want, tt.define)
-	}
-	if len(s.entries) != 0 || len(s.keys) != 0 {
-		t.Errorf("vars defined: %v", s.keys)
-	}
-
-	// A nil interface value is copied as nil, without looking at
-	// unexported fields.
-	s.Define("nil", any((*tls.Config)(nil)), "")
-	s.Define("hidden", hidden{bag: newBag("a")}, "")
-
-	// Given to WithClone, the types are copied with their functions.
-	ok := New(WithLogger(discard), WithClone(bag.Clone), WithClone((*tls.Config).Clone),
-		WithClone((*x509.CertPool).Clone))
-	ok.Define("field", withBag{}, "")
-	ok.Define("tls", &tls.Config{}, "")
-	ok.Define("nested", map[string][]*x509.CertPool{}, "")
-	ok.Define("interface", any(newBag("a")), "")
-	def := withTLS{TLS: &tls.Config{ServerName: "a"}}
-	g := ok.Bind("srv", &def)
-	if err := ok.Init(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if v := g.Load(); v.TLS == def.TLS || v.TLS.ServerName != "a" {
-		t.Errorf("group read %p (default %p)", v.TLS, def.TLS)
-	}
-
-	wantPanicMsg(t, "midflight: WithClone called with a nil function", func() { WithClone[bag](nil) })
-	wantPanicMsg(t, "midflight: WithEqual called with a nil function", func() { WithEqual[bag](nil) })
-}
-
-// TestClonePanics checks that a WithClone function's panic is recovered on
-// update paths as a PanicClone, redacted for a secret. On reads, which
-// return no error, the panic reaches the caller.
-func TestClonePanics(t *testing.T) {
-	t.Parallel()
-	wantReadPanic := func(t *testing.T, read func()) {
-		t.Helper()
-		defer func() {
-			t.Helper()
-			if r := recover(); r != "clone bug" {
-				t.Errorf("read panicked with %v, want clone bug", r)
-			}
-		}()
-		read()
-	}
-	t.Run("Override", func(t *testing.T) {
-		t.Parallel()
-		var r recorder
-		s := New(WithLogger(discard), WithMetricsHooks(r.metrics()), WithClone(fragile.Clone))
-		f := s.Define("f", fragile{}, "", Dynamic())
-		token := s.Define("token", fragile{}, "", Secret(), Dynamic())
-		if err := s.Init(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		p := wantPanic(t, f.Override(t.Context(), fragile{N: 13}, "admin"), "clone bug", "f", "admin")
-		if errors.Unwrap(p) != nil || p.kind != PanicClone {
-			t.Errorf("kind %v", p.kind)
-		}
-		wantError(t, token.Override(t.Context(), fragile{N: 13}, "admin"), "midflight: token: panic: (redacted, as token is secret)")
-		if f.Load().N != 0 {
-			t.Error("the value changed")
-		}
-		r.wantPanics(t, "f/clone", "token/clone")
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if want := []string{"f/override/panic", "token/override/panic"}; !slices.Equal(r.rejected, want) {
-			t.Errorf("rejected %q, want %q", r.rejected, want)
-		}
-	})
-	t.Run("Init", func(t *testing.T) {
-		t.Parallel()
-		// The flag of a merging var is read onto a Clone of the files'
-		// value.
-		var r recorder
-		flags := newFlags()
-		path := writeFile(t, "f: {n: 13}\n")
-		s := New(WithFiles(path), WithFlags(flags), WithLogger(discard), WithMetricsHooks(r.metrics()), WithClone(fragile.Clone))
-		f := s.Define("f", fragile{}, "")
-		if err := flags.Parse([]string{"-f={n: 1}"}); err != nil {
-			t.Fatal(err)
-		}
-		wantPanic(t, s.Init(t.Context()), "clone bug", "f", "-f")
-		if f.Load().N != 0 {
-			t.Error("the value changed")
-		}
-		r.wantPanics(t, "f/clone")
-	})
-	t.Run("after the values are applied", func(t *testing.T) {
-		t.Parallel()
-		var logs syncBuffer
-		var r recorder
-		s := New(WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()), WithClone(fragile.Clone))
-		f := s.Define("f", fragile{}, "", Dynamic())
-		if err := s.Init(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		var values []int
-		f.Observe(context.Background(), func(c Change[fragile]) { values = append(values, c.Value.N) })
-		s.OnOverride(context.Background(), func(_ string, ops []OverrideOp) { values = append(values, -len(ops)) })
-		// The value parsed from text is fresh, so it is stored without
-		// Clone. The copy for the observer panics, but the OnOverride
-		// function gets the value as text, which needs no copy.
-		if err := patch(s, "f", "{n: 13}", "admin"); err != nil {
-			t.Fatal(err)
-		}
-		syncSet(t, s)
-		if got := f.String(); got != "{n: 13}" {
-			t.Errorf("f = %s, want the value applied", got)
-		}
-		if !slices.Equal(values, []int{0, -1}) {
-			t.Errorf("calls %v, want the first call of the observer and the call of the function", values)
-		}
-		r.mu.Lock()
-		if want := []string{"f/clone"}; !slices.Equal(r.panics, want) {
-			t.Errorf("panics reported %q, want %q", r.panics, want)
-		}
-		r.mu.Unlock()
-		const want = `level=ERROR msg="midflight: Clone function panicked, values applied" key=f origin=admin err="midflight: admin: f: panic: clone bug" stack="goroutine `
-		if strings.Count(logs.String(), want) != 1 {
-			t.Errorf("not one record %s in\n%s", want, logs.String())
-		}
-
-		wantReadPanic(t, func() { f.Load() })
-		wantReadPanic(t, func() { f.In(s.Snapshot()) })
-		wantReadPanic(t, func() { f.Info() })
-		wantReadPanic(t, func() { f.Observe(context.Background(), func(Change[fragile]) {}) })
-		if got := s.Status(); !got.OK() {
-			t.Errorf("status %+v", got)
-		}
-		if got, want := PanicClone.String(), "clone"; got != want {
-			t.Errorf("PanicClone = %q, want %q", got, want)
-		}
-	})
-	t.Run("Define", func(t *testing.T) {
-		t.Parallel()
-		s := New(WithLogger(discard), WithClone(fragile.Clone))
-		wantReadPanic(t, func() { s.Define("f", fragile{N: 13}, "") })
-	})
 }
 
 // BenchmarkLoadCopies reads vars copied on each read: flat maps and lists,

@@ -724,10 +724,11 @@ func ExampleSet_Status() {
 
 // MetricsHooks connect a Set to any metrics library. This example uses
 // expvar maps; a Prometheus CounterVec or an OpenTelemetry counter works
-// the same way, with the labels as attributes. An observer that panics
-// after Init is logged and counted, and the value stays applied.
+// the same way, with the labels as attributes. Gauges, such as the number
+// of updates waiting to be delivered, are read from Status when the
+// metrics are collected, as a Prometheus GaugeFunc does.
 func ExampleMetricsHooks() {
-	var reads, changes, rejected, panics expvar.Map
+	var reads, changes, rejected expvar.Map
 	hooks := midflight.MetricsHooks{
 		Read: func(trigger midflight.Trigger, _ time.Duration, _ int, err error) {
 			result := "ok"
@@ -740,34 +741,29 @@ func ExampleMetricsHooks() {
 		Rejected: func(key string, _ midflight.Source, reason midflight.RejectReason, _ error) {
 			rejected.Add(key+" "+reason.String(), 1)
 		},
-		Panicked: func(key string, kind midflight.PanicKind, _ error) { panics.Add(key+" "+kind.String(), 1) },
 	}
 	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)), midflight.WithMetricsHooks(hooks))
 	limit := cfg.Define("limit", 10, "requests per second", midflight.Between(1, 100), midflight.Dynamic())
+	pending := expvar.Func(func() any { return cfg.Status().Pending })
 	if err := cfg.Init(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	limit.Observe(context.Background(), func(c midflight.Change[int]) {
-		if c.Value > 50 {
-			panic("limiter cannot go above 50") // a bug
-		}
-	})
 
 	limit.Override(context.Background(), 20, "admin")
 	limit.Override(context.Background(), 500, "admin") // rejected
-	limit.Override(context.Background(), 60, "admin")  // applied; the observer panics
+	limit.Override(context.Background(), 60, "admin")
 	cfg.Reload(context.Background())
 	cfg.Sync(context.Background()) // changes are reported on delivery
 	fmt.Println("reads:", reads.String())
 	fmt.Println("changes:", changes.String())
 	fmt.Println("rejected:", rejected.String())
-	fmt.Println("panics:", panics.String())
+	fmt.Println("pending:", pending.String())
 	fmt.Println("limit:", limit.Load())
 	// Output:
 	// reads: {"init ok": 1, "reload ok": 1}
 	// changes: {"limit override": 2}
 	// rejected: {"limit check": 1}
-	// panics: {"limit observer": 1}
+	// pending: 0
 	// limit: 60
 }
 
@@ -1606,57 +1602,25 @@ func ExampleEnvFile() {
 	// 6 env $MYAPP_DB_PASSWORD_FILE [redacted]
 }
 
-// A type with unexported state, such as *tls.Config, is copied with the
-// function registered for it by WithClone, wherever it appears in a var's
-// value, so each reader gets its own copy. Without one, Define panics with
-// the code to write: the Set never calls a Clone method by itself.
-func ExampleWithClone() {
+// A read copies the slices, maps and pointers of a value, but shares the
+// fields tagged yaml:"-", such as a *tls.Config that the program sets, and
+// the unexported fields: the Set calls no Clone method, and the program
+// must not modify what they point to.
+func ExampleVar_Load_shared() {
 	type server struct {
-		Addr string
-		TLS  *tls.Config `yaml:"-"` // set by the program
+		Addr  string
+		Peers []string
+		TLS   *tls.Config `yaml:"-"` // set by the program
 	}
-	def := server{Addr: ":8443", TLS: &tls.Config{MinVersion: tls.VersionTLS13}}
-	discard := midflight.WithLogger(slog.New(slog.DiscardHandler))
-	func() {
-		defer func() { fmt.Println(recover()) }()
-		midflight.New(discard).Define("server", def, "HTTPS server")
-	}()
-
-	cfg := midflight.New(discard, midflight.WithClone(func(c *tls.Config) *tls.Config { return c.Clone() }))
+	def := server{Addr: ":8443", Peers: []string{"a"}, TLS: &tls.Config{MinVersion: tls.VersionTLS13}}
+	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)))
 	srv := cfg.Define("server", def, "HTTPS server")
 	if err := cfg.Init(context.Background()); err != nil {
 		log.Fatal(err)
 	}
 	s := srv.Load()
-	s.TLS.MinVersion = tls.VersionTLS12 // changes the copy only
-	fmt.Println(srv.Load().TLS.MinVersion == tls.VersionTLS13)
+	s.Peers[0] = "b" // changes the copy only
+	fmt.Println(srv.Load().Peers, srv.Load().TLS == def.TLS)
 	// Output:
-	// midflight: Define("server"): *tls.Config has a Clone method and unexported fields; register it with midflight.WithClone(func(c *tls.Config) *tls.Config { return c.Clone() }) in New
-	// true
-}
-
-// The function registered by WithEqual decides whether an update changes
-// a value of its type, wherever it appears in a var's value. Here host
-// names that differ only in case are equal, so an override that changes
-// only the case is no change and the observer is not called.
-func ExampleWithEqual() {
-	type host string
-	cfg := midflight.New(midflight.WithLogger(slog.New(slog.DiscardHandler)),
-		midflight.WithEqual(func(a, b host) bool { return strings.EqualFold(string(a), string(b)) }))
-	upstream := cfg.Define("upstream", []host{"db.example.com"}, "upstream hosts", midflight.Dynamic())
-	if err := cfg.Init(context.Background()); err != nil {
-		log.Fatal(err)
-	}
-	upstream.Observe(context.Background(), func(c midflight.Change[[]host]) { fmt.Println("upstream:", c.Value) })
-	for _, hosts := range [][]host{{"DB.example.com"}, {"db2.example.com"}} {
-		if err := upstream.Override(context.Background(), hosts, "admin"); err != nil {
-			log.Fatal(err)
-		}
-	}
-	if err := cfg.Sync(context.Background()); err != nil {
-		log.Fatal(err)
-	}
-	// Output:
-	// upstream: [db.example.com]
-	// upstream: [db2.example.com]
+	// [a] true
 }

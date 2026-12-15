@@ -577,8 +577,8 @@ func TestFailedFirstInitRetry(t *testing.T) {
 	}
 }
 
-// TestFileLimits checks that only regular files are read, up to the size
-// limit.
+// TestFileLimits checks that a directory is not read, and that a file is
+// read up to the size limit.
 func TestFileLimits(t *testing.T) {
 	t.Parallel()
 	t.Run("directory", func(t *testing.T) {

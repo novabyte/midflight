@@ -98,9 +98,6 @@ func (v *flagValue[T]) Set(text string) error {
 	if !null {
 		x, err := v.f.parseGiven(texts, true)
 		if err != nil {
-			if p, ok := err.(*PanicError); ok {
-				err = newErrorMsg(v.f.key, SourceFlag, origin, p, p.Error())
-			}
 			v.f.set.metricRejected(v.f.key, SourceFlag, rejectReason(err), err)
 			return err
 		}

@@ -102,3 +102,48 @@ func TestAliasLimitPadded(t *testing.T) {
 		})
 	}
 }
+
+// TestAliasLimitTokens checks that unmarshaling into an any an input whose
+// aliases replay millions of short tokens fails at the cap of replayed
+// tokens of yamltext, with memory bounded by it. A large comment keeps the
+// expansion within the budget relative to the input, and the short tokens
+// within the alias limit that the root package sets for a 4 MiB file
+// (16 MiB). Before, the expansion stopped only at that limit, after about
+// 8 million tokens and hundreds of MiB of slices, maps and interface values.
+func TestAliasLimitTokens(t *testing.T) {
+	pad := strings.Repeat("# "+strings.Repeat("padding ", 15)+"\n", (1<<20)/128)
+	inputs := map[string]string{
+		"scalars":  pad + "a: &a [" + strings.Repeat("x, ", 999) + "x]\nb: [" + strings.Repeat("*a, ", 9999) + "*a]\n",
+		"mappings": pad + "a: &a [" + strings.Repeat("{}, ", 999) + "{}]\nb: [" + strings.Repeat("*a, ", 9999) + "*a]\n",
+	}
+	for name, in := range inputs {
+		for _, mode := range []string{"Unmarshal", "UnmarshalRead"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				start := time.Now()
+				var v any
+				var err error
+				if mode == "Unmarshal" {
+					err = Unmarshal([]byte(in), &v, yamltext.WithAliasLimit(16<<20))
+				} else {
+					err = UnmarshalRead(strings.NewReader(in), &v, yamltext.WithAliasLimit(16<<20))
+				}
+				elapsed := time.Since(start)
+				runtime.ReadMemStats(&after)
+				if !errors.Is(err, yamltext.ErrAliasLimit) {
+					t.Fatalf("error = %v, want %v", err, yamltext.ErrAliasLimit)
+				}
+				if raceEnabled || testing.Short() {
+					return // allocations are not meaningful
+				}
+				alloc := after.TotalAlloc - before.TotalAlloc
+				t.Logf("allocated %d KiB in %v", alloc>>10, elapsed)
+				if alloc > 200<<20 {
+					t.Errorf("allocated %d MiB, want at most 200 MiB", alloc>>20)
+				}
+			})
+		}
+	}
+}

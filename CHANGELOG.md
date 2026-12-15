@@ -8,29 +8,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- **Breaking:** A YAML merge key (`<<`) in a file is now an error, with its position and a hint. Before, it was only an unknown-key warning and the merged keys were silently dropped. A quoted `'<<'` is still an ordinary key.
+- **Breaking:** `Var.Override`, `Var.ClearOverride` and `Set.Update` take a context first: `rate.Override(ctx, 20, "admin")`. It bounds the wait for an update in progress; if it ends first, nothing is applied and the error wraps `ctx.Err()`.
+- **Breaking:** `Init` returns when its context is done, even if observers of its values are still running. The values stay applied, and the error says so.
+- **Breaking:** Reloads read the files before they take the update lock. So the unmarshalers and var checks of file and environment values may run while another update is applied, and may make overrides, which used to fail with `ErrReentrant`.
+- **Breaking:** `Set.Bind` binds nested structs. A struct or struct-pointer field is now a section whose fields are settings under its key (`-social.steam.app_id`), and its `usage` tag is a heading in the help; before, a tagged one was one var. Give it with `Field` to keep it one var, or tag it `yaml:"-"` or give it with `Skip` if it is not config, such as a `*tls.Config`. Types that read themselves, such as `time.Time`, stay one var, and an embedded struct without a yaml name is inlined. Bind sets nil section pointers to new zero structs.
+- **Breaking:** `PrintDefaults` groups bound settings under their innermost section, and some panic and error messages of `Bind`, `Group.Var` and `Group.Check` changed.
+- **Breaking:** A null (`null` or `~`) sets nothing, so the next source down applies: `port: ~` keeps the port of an earlier file or the default. To set a zero value, write it (`0`, `""`, `[]`). A null still deletes a map entry, and a `Tx.Patch` of null clears the override.
 - **Breaking:** List flags no longer split at commas: `-tag b,c` is one item. Repeat the flag or write `-tag [a, b]` for several items. Environment variables and `Tx.Patch` still accept `a, b`.
-- **Breaking:** A null (`null` or `~`) sets nothing, so the source below applies: `port: ~` keeps the port of an earlier file or the default. To set a zero value, write it (`0`, `""`, `[]`). A null still deletes a map entry, and a `Tx.Patch` of null clears the override.
-- **Breaking:** A check that calls `Load` on a var of its own Set fails the update at every run, not only at startup, so its error cannot show a running secret. Checks read values with `In(s)`.
-- **Breaking:** `Var.Override`, `Var.ClearOverride` and `Set.Update` take a context first. It bounds the wait for another update; if it ends first, nothing is applied.
-- **Breaking:** `Init` returns when its context is done, even if the observers of its values are still running. The values stay applied, and the error says so.
-- **Breaking:** Reloads read files before they take the update lock, so the unmarshalers and var checks of file and environment values run outside it. `Init` and `Reload` called from code that an update or a reload runs return `ErrReentrant`.
-- **Breaking:** `Set.Bind` binds nested config structs. A field of struct or struct-pointer type is a section whose fields are settings under its key (`-social.steam.app_id`), and its `usage` tag is its heading in the help. Give a struct field with `Field` to keep it one var. Bind allocates nil section pointers.
-- **Breaking:** `PrintDefaults` groups bound settings under their innermost section, and some panic and error texts of `Bind`, `Group.Var` and `Group.Check` changed.
+- **Breaking:** A YAML merge key (`<<`) is now an error, in a file (with its position and a hint) or in the text of another source. Before, it was treated as an unknown key, and the merged keys were silently dropped. A quoted `'<<'` is still an ordinary key.
+- **Breaking:** Every Set and Group check runs on every update. Before, a check was skipped when none of the vars it read with `In` had changed since it last passed.
+- **Breaking:** `Load` in a check returns the running values instead of failing startup. Read the values being checked with `In(s)`.
+- **Breaking:** Panics are recovered only on the delivery goroutine (observers, `OnOverride` functions, `MetricsHooks.Changed`) and by `Watch` and `Signal`. Elsewhere, those of checks, unmarshalers and the `Read`, `Rejected` and `WatchFailed` hooks reach the caller, and a panic in a check or an unmarshaler applies nothing. A panic in a call that `Observe` makes itself, with the current value, reaches its caller and removes the observer. `Watch` and `Signal` log a panic at Error with its value and stack, not redacted even for a secret var, and keep running; a reload that panics in a check or an unmarshaler fails, and `Status` and `MetricsHooks.Read` get its error without the value and stack.
+- **Breaking:** `MetricsHooks.Folded` is called by each update that folds, before it returns, with the number of updates it folded: 1 when it joins a fold, or all those waiting plus itself when it starts one (1025 at the 1024-update limit). Its panics reach the caller of that update, unless `Watch` or `Signal` made it, and the values stay applied.
+- **Breaking:** Change log records give values to the handler as `slog.LogValuer`s. A marshaler that panics there leaves slog's text of the panic in the record, instead of `[marshaler panicked]` and an Error record.
 
 ### Added
 
 - Bool vars accept the forms of `strconv.ParseBool` (`1`, `0`, `t`, `F`, `TRUE` and so on) in environment variables, flags and `Tx.Patch`. Files still take only `true` and `false`.
-- A config file may be a pipe or a device, as with `-config <(gen-config)`, `/dev/stdin` or a FIFO. `Init` reads it once, waiting for a FIFO's writer within its context, and reloads keep that content.
+- A config file may be a named pipe or a character device, as with `-config <(gen-config)`, `/dev/stdin` or a FIFO, also through `WithFS`, and so may the file of `EnvFile`. `Init` reads it once, waiting for a FIFO's writer until its context is done, and reloads keep that content.
 - `Set.SetLogger` replaces the logger at any time, for programs that build their logger from their config.
-- `Group.Ref(&def.Socket.Port)` reads one field of a group with its own type (`Load`, `In`, `Key`, `Info`), including fields bound from their usage tag.
-- `Group.Section(def.Satori)` returns the group of one section. Its checks read only that section, start with its key, and are redacted only if the section holds a secret.
-- `Field` and `Skip` take fields at any depth, and the old keys of `Alias` are relative to the field's section.
+- `Group.Ref(&def.Socket.Port)` reads one field of a group with its own type (`Load`, `In`, `Key`, `Info`), including fields bound from their `usage` tag, which have no `Var`.
+- `Group.Section(def.Satori)` returns the group of one section. Its `Check` reads only that section, so its errors start with the section's key and are redacted only if the section holds a secret.
+- `Field` and `Skip` accept fields at any depth, such as `&def.Socket.Port`, and the old keys of an `Alias` are relative to the field's section.
+- `Status.Pending`: the number of updates applied but not yet delivered to the logs, hooks and observers. Read it as a gauge when metrics are collected.
+
+### Removed
+
+- **Breaking:** `PanicKind` and its constants, `MetricsHooks.Panicked` and `RejectPanic`, as most panics are no longer recovered. The other `RejectReason` values keep their numbers.
+- **Breaking:** `MetricsHooks.QueueDepth`. Read `Status().Pending` as a gauge instead.
+- **Breaking:** `ErrReentrant`. The calls that returned it, such as an update made by a check or `Sync` called by an observer, now wait until their context is done. The package docs list the calls to avoid.
+- **Breaking:** `WithClone` and `WithEqual`. Values are compared as types without them were: by `reflect.DeepEqual`, except `time.Time`, NaN and `Redacted`. Reads still copy slices, maps and pointers, and now share the values of fields tagged `yaml:"-"`, as they did those of unexported fields: do not modify them. `Define` and `Bind` no longer panic for a type with a Clone method.
+- The error for a YAML alias that copies the value of a secret var. The alias now works like any other, so the var that uses it shows the secret unless it is secret too.
+- The warning about vars read before `Init`. `Status().Loaded` still reports a missing `Init`.
 
 ### Fixed
 
-- A reload stuck in a hung file read, as on a stalled network file system, no longer blocks `Override`, `ClearOverride` and `Update`.
-- A check of one Set that loads a var of another Set no longer fails the other Set's update with a false "check read x with Load".
+- Overrides, `ClearOverride` and `Update` no longer wait for a reload stuck in a hung file read, as on a stalled network file system.
+- `Set.Observe` with no vars sees the changes of vars defined after it is called. Before, it missed them until a var defined earlier changed.
+- A config file can no longer make a read slow or memory-hungry with thousands of `%TAG` directives or aliases that expand to millions of tiny values: a document holds at most 64 `%TAG` directives, and its aliases expand to at most 1,048,576 YAML tokens.
+- Memory stays bounded behind a stuck observer when updates change many vars: waiting updates are also folded once they hold 65,536 changes. Before, they were folded only past 1024 updates, whatever their size.
+- `Sync` waits for every update whose values `Load` already returns, including one still being applied. Before, it could return before an update that was applied but not yet queued for delivery. With a context that is already done, it now returns the context's error at once.
 
 ## [0.9.0] - 2026-12-14
 

@@ -73,6 +73,14 @@ const (
 	replayText   = 8
 )
 
+// maxReplayTokens caps the number of tokens that alias expansion replays
+// in each document, whatever their size and whatever WithAliasLimit (see
+// ExpandAliases and ErrAliasLimit, whose docs state it). Short tokens cost
+// little text but much memory once unmarshaled (an interface value, a
+// slice or a map each), and the budget relative to the input lets a large
+// input of comments replay tens of millions of them.
+const maxReplayTokens = 1 << 20
+
 var errLazyAnchor = errors.New("yaml: internal error recording an anchored node")
 
 // resetDocument discards the anchors of the current document.
@@ -92,7 +100,7 @@ func (d *decoderState) resetDocument() {
 	d.inner = -1
 	d.recording, d.eager, d.lazyOpen = 0, 0, 0
 	d.replayPos, d.replayEnd = 0, 0
-	d.expanded = 0
+	d.expanded, d.replays = 0, 0
 }
 
 // releaseArena releases the memory of alias expansion if it is too large
@@ -198,8 +206,10 @@ func (d *decoderState) replayNext() (*event, error) {
 	}
 	d.replayed += 1 + text
 	d.expanded += size
+	d.replays++
 	// The budget grows with the input read up to the alias (replayOff).
-	if d.replayed > replayBase+replayFactor*d.replayOff || d.maxExpand > 0 && d.expanded > d.maxExpand {
+	if d.replayed > replayBase+replayFactor*d.replayOff || d.replays > maxReplayTokens ||
+		d.maxExpand > 0 && d.expanded > d.maxExpand {
 		return nil, newDecodeError(d.replayAt, ErrAliasLimit)
 	}
 	d.replayPos++

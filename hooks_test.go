@@ -36,6 +36,22 @@ func withMaxQueue(n int) Option {
 	return Option{func(o *options) { hooksOf(o).maxQueue = n }}
 }
 
+// withMaxQueueChanges returns an Option that replaces maxQueueChanges with
+// n: the number of changes and override operations that the waiting
+// notifications may hold before they are folded (see Set.enqueue). It lets
+// a test fold a few updates of a few vars.
+func withMaxQueueChanges(n int) Option {
+	return Option{func(o *options) { hooksOf(o).maxQueueChanges = n }}
+}
+
+// withAfterCommit returns an Option that makes Set.apply call fn once it
+// has stored the states of an update, before the update is enqueued, while
+// it holds updateMu. It lets a test act while Load shows values that are
+// not yet enqueued.
+func withAfterCommit(fn func()) Option {
+	return Option{func(o *options) { hooksOf(o).afterCommit = fn }}
+}
+
 // hooksOf returns the test hooks of o, creating them if o has none.
 func hooksOf(o *options) *testHooks {
 	if o.hooks == nil {

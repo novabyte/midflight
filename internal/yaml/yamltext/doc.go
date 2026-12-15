@@ -17,7 +17,8 @@
 // node. Each document reads as one top-level value, so a multi-document
 // stream reads like a stream of concatenated JSON values. Directives and
 // document markers ("---" and "...") are handled internally and are not
-// reported as tokens. An empty document reads as a null scalar.
+// reported as tokens. A document may have at most 64 %TAG directives; more
+// are a syntax error. An empty document reads as a null scalar.
 //
 // Nodes are reported as tokens whatever their presentation:
 //   - A scalar is a single token whose [Kind] is resolved with the YAML 1.2

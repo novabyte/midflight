@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 // A tiedSet is a Set whose Dynamic vars db.primary and db.replica must be
@@ -25,9 +25,7 @@ type tiedSet struct {
 	other            *Var[int]    // Dynamic, between 0 and 100
 	port             *Var[int]    // restart-only
 	req              *Var[string] // Required and Dynamic, set by an override made before Init
-	frag             *Var[fragile]
-	eq               *Var[reentryEqual] // its WithEqual function panics once eqBomb is set
-	eqBomb           atomic.Bool
+	bug              *Var[int]    // Dynamic, its check panics on 13 (see checkBug)
 	rec              *recorder
 	logs             *syncBuffer
 
@@ -42,16 +40,14 @@ type tiedSet struct {
 func newTiedSet(t *testing.T, initialize bool) *tiedSet {
 	t.Helper()
 	ts := &tiedSet{rec: new(recorder), logs: new(syncBuffer)}
-	s := New(WithLogger(textLogger(ts.logs, false)), WithMetricsHooks(ts.rec.metrics()), WithEqual(reentryEqual.Equal),
-		WithClone(fragile.Clone))
+	s := New(WithLogger(textLogger(ts.logs, false)), WithMetricsHooks(ts.rec.metrics()))
 	ts.s = s
 	ts.primary = s.Define("db.primary", "db-1", "", Dynamic())
 	ts.replica = s.Define("db.replica", "db-1", "", Dynamic())
 	ts.other = s.Define("other", 1, "", Dynamic(), Between(0, 100))
 	ts.port = s.Define("port", 80, "")
 	ts.req = s.Define("req", "", "", Required(), Dynamic())
-	ts.frag = s.Define("frag", fragile{}, "", Dynamic())
-	ts.eq = s.Define("eq", reentryEqual{hook: ts.eqHook}, "", Dynamic())
+	ts.bug = s.Define("bug", 0, "", Dynamic(), Check(checkBug))
 	s.Check(func(snap *Snapshot) error {
 		if p, r := ts.primary.In(snap), ts.replica.In(snap); p != r {
 			return fmt.Errorf("db.primary %s differs from db.replica %s", p, r)
@@ -67,14 +63,6 @@ func newTiedSet(t *testing.T, initialize bool) *tiedSet {
 		ts.load(t)
 	}
 	return ts
-}
-
-// eqHook is called by the values of ts.eq. It panics once ts.eqBomb is
-// set.
-func (ts *tiedSet) eqHook() {
-	if ts.eqBomb.Load() {
-		panic("equal bug")
-	}
 }
 
 // load initializes the Set of ts and adds its observers.
@@ -268,7 +256,9 @@ func TestUpdateTogether(t *testing.T) {
 // its values together, changes nothing: no value, source, origin, Status
 // or override, no observer call and no OnOverride op. It returns the same
 // error as Var.Override, and MetricsHooks.Rejected reports it once with
-// its reason, unless it is a program error (an unknown key).
+// its reason, unless it is a program error (an unknown key). The panic of
+// a check reaches the caller instead, also changing nothing, and is not
+// reported.
 func TestUpdateRefused(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -280,7 +270,7 @@ func TestUpdateRefused(t *testing.T) {
 		origin   string
 		msg      []string // substrings of the message
 		rejected string   // as reported to Rejected, or ""
-		panics   []string // as reported to Panicked
+		panic    string   // the panic that reaches the caller instead of an error, if not ""
 	}{
 		{
 			name:     "restart-only",
@@ -344,27 +334,9 @@ func TestUpdateRefused(t *testing.T) {
 			msg:    []string{`midflight: unknown key "nokey"`},
 		},
 		{
-			name:     "WithClone function",
-			change:   func(ts *tiedSet, tx *Tx) { tx.Override(ts.frag, fragile{N: 13}) },
-			key:      "frag",
-			src:      SourceOverride,
-			origin:   "admin",
-			msg:      []string{"midflight: frag: panic: clone bug"},
-			rejected: "frag/override/panic",
-			panics:   []string{"frag/clone"},
-		},
-		{
-			name: "WithEqual function",
-			change: func(ts *tiedSet, tx *Tx) {
-				ts.eqBomb.Store(true)
-				tx.Override(ts.eq, reentryEqual{N: 13, hook: ts.eqHook})
-			},
-			key:      "eq",
-			src:      SourceOverride,
-			origin:   "admin",
-			msg:      []string{"midflight: admin: eq: panic: equal bug"},
-			rejected: "eq/override/panic",
-			panics:   []string{"eq/equal"},
+			name:   "panic of a check",
+			change: func(ts *tiedSet, tx *Tx) { tx.Override(ts.bug, 13) },
+			panic:  "check bug",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,17 +351,22 @@ func TestUpdateRefused(t *testing.T) {
 			}
 			ts.delivered(t)
 			state, enqueued := ts.state(), ts.enqueued()
-			ts.rec.mu.Lock()
-			ts.rec.panics = nil
-			ts.rec.mu.Unlock()
 
-			err := ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
-				tx.Override(ts.other, 50) // valid, but must not apply either
-				tx.Override(ts.replica, "db-2")
-				tc.change(ts, tx)
-				return nil
-			})
-			wantError(t, err, tc.msg...)
+			var err error
+			update := func() {
+				err = ts.s.Update(t.Context(), "admin", func(tx *Tx) error {
+					tx.Override(ts.other, 50) // valid, but must not apply either
+					tx.Override(ts.replica, "db-2")
+					tc.change(ts, tx)
+					return nil
+				})
+			}
+			if tc.panic != "" {
+				wantPanicMsg(t, tc.panic, update)
+			} else {
+				update()
+				wantError(t, err, tc.msg...)
+			}
 			if tc.is != nil && !errors.Is(err, tc.is) {
 				t.Errorf("error %v does not wrap %v", err, tc.is)
 			}
@@ -416,7 +393,6 @@ func TestUpdateRefused(t *testing.T) {
 			if !slices.Equal(rejected, want) {
 				t.Errorf("rejected %q, want %q", rejected, want)
 			}
-			ts.rec.wantPanics(t, tc.panics...)
 		})
 	}
 }
@@ -770,11 +746,11 @@ func TestUpdateBeforeInitChecked(t *testing.T) {
 	wantValue(t, ts.replica, "db-2", SourceOverride)
 }
 
-// TestUpdateReentrant checks that Update called by a var check, which runs
-// while the update lock is held, fails with ErrReentrant and changes
-// nothing; TestReentrantUpdate covers the other code an update runs. An
-// Update called by an observer succeeds without waiting for the delivery
-// in progress.
+// TestUpdateReentrant checks that Update called by a var check of an
+// Update, which runs while the update lock is held, waits until its
+// context is done, then fails and changes nothing; TestReentrantWaits
+// covers the calls of a Set check. An Update called by an observer
+// succeeds without waiting for the delivery in progress.
 func TestUpdateReentrant(t *testing.T) {
 	t.Parallel()
 	s := New(WithLogger(discard))
@@ -783,7 +759,9 @@ func TestUpdateReentrant(t *testing.T) {
 	var inner []error
 	c := s.Define("c", 0, "", Dynamic(), Check(func(v int) error {
 		if v == 2 {
-			inner = append(inner, s.Update(context.Background(), "check", func(tx *Tx) error { tx.Override(a, 2); return nil }))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+			defer cancel()
+			inner = append(inner, s.Update(ctx, "check", func(tx *Tx) error { tx.Override(a, 2); return nil }))
 		}
 		return nil
 	}))
@@ -799,10 +777,10 @@ func TestUpdateReentrant(t *testing.T) {
 		t.Fatalf("inner updates %v, want 1", inner)
 	}
 	for _, err := range inner {
-		if !errors.Is(err, ErrReentrant) {
-			t.Errorf("Update by a check returned %v, want ErrReentrant", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Update by a check returned %v, want context.DeadlineExceeded", err)
 		}
-		wantError(t, err, "midflight: Update called during an update, by a check or other code that the update runs: it would deadlock")
+		wantError(t, err, "midflight: Update stopped while waiting for another update, nothing applied")
 	}
 	wantValue(t, a, 0, SourceDefault)
 
@@ -871,8 +849,8 @@ func TestUpdateGroup(t *testing.T) {
 }
 
 // TestUpdateSecrets checks that the values of secret and Redacted vars do
-// not show in the errors, logs or panics of an update, failed or not, nor
-// in the panic of an OnOverride function. The ops given to OnOverride do
+// not show in the errors or logs of an update, failed or not, nor in the
+// panic of an OnOverride function. The ops given to OnOverride do
 // carry them, so a peer can replay them.
 func TestUpdateSecrets(t *testing.T) {
 	t.Parallel()
@@ -883,7 +861,7 @@ func TestUpdateSecrets(t *testing.T) {
 	}
 	var logs syncBuffer
 	var rec recorder
-	s := New(WithLogger(textLogger(&logs, true)), WithMetricsHooks(rec.metrics()), WithClone(fragile.Clone))
+	s := New(WithLogger(textLogger(&logs, true)), WithMetricsHooks(rec.metrics()))
 	token := s.Define("token", "t0", "", Secret(), Dynamic(), Check(func(v string) error {
 		if strings.HasPrefix(v, "bad") {
 			return fmt.Errorf("bad token %q", v)
@@ -894,7 +872,6 @@ func TestUpdateSecrets(t *testing.T) {
 	pass := s.Define("pass", Redact("p0"), "", Dynamic())
 	pin := s.Define("pin", Redact(0), "", Dynamic())
 	cr := s.Define("creds", creds{User: "u"}, "", Dynamic())
-	frag := s.Define("frag", fragile{}, "", Secret(), Dynamic())
 	s.Check(func(snap *Snapshot) error {
 		if token.In(snap) != other.In(snap) {
 			return fmt.Errorf("token %s differs from token2 %s", token.In(snap), other.In(snap))
@@ -914,7 +891,6 @@ func TestUpdateSecrets(t *testing.T) {
 		func(tx *Tx) { tx.Patch("pin", "["+secret) },
 		func(tx *Tx) { tx.Override(token, secret) }, // fails the Set check
 		func(tx *Tx) { tx.Patch("pin", secret) },
-		func(tx *Tx) { tx.Override(frag, fragile{N: 13}) },
 	} {
 		errs = append(errs, s.Update(t.Context(), "admin", func(tx *Tx) error { fn(tx); return nil }))
 	}
@@ -932,9 +908,6 @@ func TestUpdateSecrets(t *testing.T) {
 	for i, err := range errs {
 		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(fmt.Sprintf("%+v", err), secret) {
 			t.Errorf("error %d: %v", i, err)
-		}
-		if p, ok := panicOf(err); ok && (strings.Contains(fmt.Sprint(p.Value), secret) || len(p.Stack) > 0) {
-			t.Errorf("panic %d not redacted: %v", i, p.Value)
 		}
 	}
 	if strings.Contains(logs.String(), secret) {

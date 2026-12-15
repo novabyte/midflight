@@ -19,17 +19,16 @@ import (
 
 // TestSync checks that Sync returns at once when nothing waits for
 // delivery, otherwise waits for a slow observer, returns its context's
-// error when that is done first, and covers updates that other goroutines
-// made before the call.
+// error when that is done first (at once if it is done when Sync is
+// called, as Sync takes the lock of the updates), and covers updates that
+// other goroutines made before the call.
 func TestSync(t *testing.T) {
 	t.Parallel()
 	t.Run("nothing queued", func(t *testing.T) {
 		t.Parallel()
 		s := New(WithLogger(discard))
 		a := s.Define("a", 0, "", Dynamic())
-		done, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := s.Sync(done); err != nil {
+		if err := s.Sync(t.Context()); err != nil {
 			t.Errorf("Sync on a new Set: %v", err)
 		}
 		if err := s.Init(t.Context()); err != nil {
@@ -39,8 +38,13 @@ func TestSync(t *testing.T) {
 			t.Fatal(err)
 		}
 		syncSet(t, s)
-		if err := s.Sync(done); err != nil {
+		if err := s.Sync(t.Context()); err != nil {
 			t.Errorf("Sync once delivered: %v", err)
+		}
+		done, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := s.Sync(done); err != context.Canceled {
+			t.Errorf("Sync with a done context: %v, want %v", err, context.Canceled)
 		}
 		s.queueMu.Lock()
 		defer s.queueMu.Unlock()
@@ -470,9 +474,8 @@ func TestInitDeliveredAlone(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var logs syncBuffer
-		var r recorder
 		path := writeFile(t, "a: 1\n")
-		s := New(WithFiles(path), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+		s := New(WithFiles(path), WithLogger(textLogger(&logs, false)))
 		a := s.Define("a", 0, "", Dynamic())
 		entered, release := make(chan struct{}), make(chan struct{})
 		var got []int
@@ -507,7 +510,6 @@ func TestInitDeliveredAlone(t *testing.T) {
 		if want := []int{0, 1, 3}; !slices.Equal(got, want) {
 			t.Errorf("observer got %v, want %v", got, want)
 		}
-		r.wantPanics(t, "a/observer", "a/observer")
 		out := logs.String()
 		if strings.Contains(out, "startup bug") {
 			t.Errorf("the panic returned by Init is logged:\n%s", out)
@@ -575,16 +577,69 @@ func TestSyncMerged(t *testing.T) {
 	})
 }
 
+// TestSyncVisibleUpdate checks that Sync waits for an update whose values
+// Load already shows but that is not yet enqueued, and returns once its
+// observer has run. Before, Sync read the count of the updates enqueued
+// without the lock of the updates, and returned at once.
+func TestSyncVisibleUpdate(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		committed, proceed := make(chan struct{}), make(chan struct{})
+		armed := false // set before the update starts, read by the hook on its goroutine
+		s := New(WithLogger(discard), withAfterCommit(func() {
+			if armed {
+				close(committed)
+				<-proceed
+			}
+		}))
+		a := s.Define("a", 0, "", Dynamic())
+		if err := s.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var got []int // of the observer, read once Sync returns
+		a.Observe(context.Background(), func(c Change[int]) { got = append(got, c.Value) })
+		armed = true
+		updated := make(chan error, 1)
+		go func() { updated <- a.Override(context.Background(), 1, "admin") }()
+		<-committed // applied, not yet enqueued
+		if v := a.Load(); v != 1 {
+			t.Fatalf("Load = %d once the update is applied, want 1", v)
+		}
+		synced := make(chan error, 1)
+		go func() { synced <- s.Sync(context.Background()) }()
+		synctest.Wait() // Sync waits, or has returned
+		early := false
+		select {
+		case err := <-synced:
+			early = true
+			t.Errorf("Sync returned %v before the update that Load shows was delivered", err)
+		default:
+		}
+		close(proceed)
+		if err := <-updated; err != nil {
+			t.Errorf("Override: %v", err)
+		}
+		if early {
+			return
+		}
+		if err := <-synced; err != nil {
+			t.Errorf("Sync: %v", err)
+		}
+		if want := []int{0, 1}; !slices.Equal(got, want) {
+			t.Errorf("observer got %v once Sync returned, want %v", got, want)
+		}
+	})
+}
+
 // TestSlowObserver checks that an observer slower than the updates gets
 // one call with the latest value for all updates that waited, so it ends
 // on the last value with far fewer calls than updates and the queue stays
-// short. Each update used to be delivered alone: 100 calls and a growing
-// queue.
+// short (Status.Pending). Each update used to be delivered alone: 100
+// calls and a growing queue.
 func TestSlowObserver(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		var r recorder
-		s := New(WithLogger(discard), WithMetricsHooks(r.metrics()))
+		s := New(WithLogger(discard))
 		a := s.Define("a", 0, "", Dynamic())
 		if err := s.Init(t.Context()); err != nil {
 			t.Fatal(err)
@@ -597,10 +652,13 @@ func TestSlowObserver(t *testing.T) {
 			}
 		})
 		const updates = 100
+		// pending is the most updates waiting after an update.
+		var pending int
 		for v := 1; v <= updates; v++ { // one per millisecond
 			if err := a.Override(t.Context(), v, "admin"); err != nil {
 				t.Fatal(err)
 			}
+			pending = max(pending, s.Status().Pending)
 			time.Sleep(time.Millisecond)
 		}
 		if err := s.Sync(context.Background()); err != nil {
@@ -615,10 +673,8 @@ func TestSlowObserver(t *testing.T) {
 				t.Errorf("call %v after %v", got[i], got[i-1])
 			}
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if m := slices.Max(r.depths); m > 25 || r.depths[len(r.depths)-1] != 0 {
-			t.Errorf("QueueDepth got %v, want at most 25, and 0 last", r.depths)
+		if last := s.Status().Pending; pending > 25 || last != 0 {
+			t.Errorf("Status().Pending got up to %d, and %d last; want at most 25, and 0", pending, last)
 		}
 	})
 }

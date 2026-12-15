@@ -121,12 +121,13 @@ func (s *Set) envText(ctx context.Context, b *base) (envRead, error) {
 
 // readEnvFile returns the content of the file at path, named by the
 // NAME_FILE variable of a var (see EnvFile), without one trailing newline
-// ("\n" or "\r\n"). It reads the file as the files of a Set are (see
-// readFile), in fsys if not nil, but only a regular file. Its error names
+// ("\n" or "\r\n"). It reads the file as the first read of the sources
+// reads the files of a Set (see readFile), in fsys if not nil, a pipe or
+// a device included, but keeps nothing for the next read. Its error names
 // the path, never the content, which may be a secret.
 func readEnvFile(ctx context.Context, fsys fs.FS, path string, limit int64) (string, error) {
 	state := fileState{File: File{Path: path}}
-	data, err := readFile(ctx, fsys, &state, limit, false)
+	data, err := readFile(ctx, fsys, &state, limit, true)
 	if err != nil {
 		if e, ok := err.(*Error); ok {
 			err = e.Err

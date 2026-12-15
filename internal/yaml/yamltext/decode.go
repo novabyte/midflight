@@ -98,6 +98,7 @@ type decoderState struct {
 	replayed  int64        // cost of the tokens replayed in the stream
 	expanded  int64        // bytes of the tokens replayed in the document (see WithAliasLimit)
 	maxExpand int64        // limit of expanded, or 0 for none
+	replays   int64        // number of tokens replayed in the document (see maxReplayTokens)
 	replayEv  event
 
 	last    textPos // position of the last token read

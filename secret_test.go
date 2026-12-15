@@ -6,7 +6,6 @@ package midflight
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -16,10 +15,9 @@ import (
 )
 
 // TestSetCheckSecretRead checks which reads of a secret redact the error of
-// a Set check: reads through In on its Snapshot, and reads with Load at
-// startup. The Load error replaces the check's own and names keys only.
-// Reads by other goroutines while the check runs do not redact it, and
-// neither does a check that read the secret and passed.
+// a Set check: reads through In on its Snapshot. Reads by other goroutines
+// while the check runs do not redact it, and neither does a check that
+// read the secret and passed.
 func TestSetCheckSecretRead(t *testing.T) {
 	t.Parallel()
 	newSet := func(read func(s *Set, token *Var[string], snap *Snapshot) string) (*Set, *Var[int]) {
@@ -43,19 +41,6 @@ func TestSetCheckSecretRead(t *testing.T) {
 		}
 		wantError(t, patch(s, "n", "5", "admin"),
 			`midflight: check failed (redacted, as it read the secret token) (read n from override "admin")`)
-	})
-
-	t.Run("Load at startup", func(t *testing.T) {
-		t.Parallel()
-		s, n := newSet(func(_ *Set, token *Var[string], _ *Snapshot) string { return token.Load() })
-		if err := n.Override(t.Context(), 5, "admin"); err != nil { // staged, checked by Init
-			t.Fatal(err)
-		}
-		err := s.Init(t.Context())
-		wantError(t, err, "midflight: check read token with Load")
-		if strings.Contains(err.Error(), "s3cret") {
-			t.Errorf("error %v", err)
-		}
 	})
 
 	t.Run("other goroutine", func(t *testing.T) {
@@ -108,73 +93,6 @@ func TestSetCheckSecretRead(t *testing.T) {
 	})
 }
 
-// TestSecretAnchor checks that the value of a secret cannot have an anchor,
-// since aliases would copy it into vars that are not secret.
-func TestSecretAnchor(t *testing.T) {
-	t.Parallel()
-	var logs bytes.Buffer
-	path := writeFile(t, "db: {password: &pw s3cret-pw, user: *pw, port: *pw}\n")
-	s := New(WithFiles(path), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-	s.Define("db.password", "", "", Secret(), Dynamic())
-	user := s.Define("db.user", "app", "", Dynamic())
-	s.Define("db.port", 0, "", Dynamic()) // its error would quote the value
-	err := s.Init(t.Context())
-	wantError(t, err, "midflight: "+path+`:1:37: the alias "*pw" copies the secret db.password; secrets must not be copied`)
-	wantError(t, err, "midflight: "+path+`:1:48: the alias "*pw" copies the secret db.password`)
-	if e, ok := errors.AsType[*Error](err); !ok || e.Key != "" || e.Source != SourceFile || e.Origin != path+":1:37" {
-		t.Errorf("error %#v", e)
-	}
-	if strings.Contains(err.Error()+logs.String(), "s3cret") || user.Load() != "app" {
-		t.Errorf("secret shown or copied: %v\n%s", err, logs.String())
-	}
-}
-
-// TestSecretYAMLAliases checks that an alias cannot copy a secret through
-// an anchor on its value, inside it or around it. Anchors themselves, and
-// aliases to other anchors, are allowed.
-func TestSecretYAMLAliases(t *testing.T) {
-	t.Parallel()
-	type db struct {
-		Password string
-		Host     string
-	}
-	for _, tt := range []struct {
-		name, file, want string
-	}{
-		{"inside a secret list", "api:\n  keys: [&k s3cret]\nname: *k\n", `:3:7: the alias "*k" copies the secret api.keys`},
-		{"inside a secret struct", "db: {password: &p s3cret, host: h}\nname: *p\n", `:2:7: the alias "*p" copies the secret db`},
-		{"around a secret", "api: &a\n  token: s3cret\n  keys: [x]\nlimits: *a\n", `:4:9: the alias "*a" copies the secret api.keys`},
-		{"around, as a key", "api:\n  &t token: s3cret\nother: {*t : 1}\n", ""},
-		{"secret key anchor", "api: {keys: [&k s3cret]}\nlimits: {x: *k}\n", `:2:13: the alias "*k" copies the secret api.keys`},
-		{"anchor only", "api: {token: &t s3cret, keys: [a]}\nname: n\n", ""},
-		{"other anchor", "name: &n app\napi: {token: *n}\n", ""},
-		{"later anchor of the same name", "api: {token: &x s3cret}\nname: &x app\nother: {y: *x}\n", ""},
-		{"long alias name", "api: {token: &" + strings.Repeat("n", 300) + " s3cret}\nname: *" + strings.Repeat("n", 300) + "\n", `copies the secret api.token`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			path := writeFile(t, tt.file)
-			s := New(WithFiles(path), WithUnknownKeys(IgnoreUnknownKeys), WithLogger(discard))
-			s.Define("api.token", "", "", Secret())
-			s.Define("api.keys", []string{}, "", Secret())
-			s.Define("db", db{}, "", Secret())
-			s.Define("name", "", "")
-			s.Define("limits", map[string]string{}, "")
-			err := s.Init(t.Context())
-			if tt.want == "" {
-				if err != nil && strings.Contains(err.Error(), "alias") {
-					t.Fatalf("Init: %v", err)
-				}
-				return
-			}
-			wantError(t, err, tt.want)
-			if strings.Contains(err.Error(), "s3cret") || len(err.Error()) > 300 {
-				t.Errorf("error %q", err)
-			}
-		})
-	}
-}
-
 // TestSecretChecks checks that the errors of a failed check of a secret var,
 // from a file, the environment or an override, and its printed forms and
 // logs never show the value.
@@ -210,22 +128,14 @@ func TestSecretChecks(t *testing.T) {
 	}
 }
 
-// TestSecretPanics checks that a panic in code given the value of a secret
-// var, or in a Set check that read one, shows neither the value nor the
-// stack in errors and logs.
+// TestSecretPanics checks that the panic of an observer given the value
+// of a secret var, which the delivery goroutine recovers, shows neither
+// the value nor the stack in the logs.
 func TestSecretPanics(t *testing.T) {
 	t.Parallel()
 	var logs syncBuffer
 	s := New(WithLogger(textLogger(&logs, false)))
-	leak := func(v string) error {
-		if strings.HasPrefix(v, "s3cret-") {
-			panic("bad " + v)
-		}
-		return nil
-	}
-	token := s.Define("token", "", "", Secret(), Dynamic(), Check(leak))
-	key := s.Define("key", "", "", Secret(), Dynamic())
-	s.Check(func(snap *Snapshot) error { return leak(key.In(snap)) })
+	token := s.Define("token", "", "", Secret(), Dynamic())
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -234,21 +144,6 @@ func TestSecretPanics(t *testing.T) {
 			panic("bad " + c.Value)
 		}
 	})
-	for _, tt := range []struct {
-		err  error
-		want string
-	}{
-		{token.Override(t.Context(), "s3cret-1", "admin"), "midflight: token: panic: (redacted, as token is secret)"},
-		{patch(s, "token", "s3cret-2", "admin"), "midflight: token: panic: (redacted, as token is secret)"},
-		{key.Override(t.Context(), "s3cret-3", "admin"), `midflight: panic: (redacted, as the check read the secret key) (read key from override "admin")`},
-	} {
-		if tt.err == nil || tt.err.Error() != tt.want {
-			t.Errorf("error %v, want %s", tt.err, tt.want)
-		}
-		if p, ok := errors.AsType[*PanicError](tt.err); !ok || p.Stack != nil {
-			t.Errorf("panic %+v, want one without a stack", p)
-		}
-	}
 	if err := token.Override(t.Context(), "s3cret", "admin"); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +208,7 @@ func TestSecretOverrideOps(t *testing.T) {
 
 // TestSecretMerged checks that errors do not show the value of a secret
 // struct var whose environment and flag values are merged again onto a new
-// file value. It covers a failed check and a check that panics.
+// file value, when a check fails.
 func TestSecretMerged(t *testing.T) {
 	// Not parallel: t.Setenv.
 	t.Setenv("SM_DB", "{port: 3}")
@@ -322,10 +217,7 @@ func TestSecretMerged(t *testing.T) {
 	flags := newFlags()
 	s := New(WithFiles(path), WithEnvPrefix("SM"), WithFlags(flags), WithLogger(textLogger(&logs, true)))
 	check := Check(func(c mergeCfg) error {
-		switch {
-		case c.Host == "s3cret-panic" && c.Port != 0:
-			panic("bad " + c.Host)
-		case c.Host == "s3cret-bad" && c.Port != 0:
+		if c.Host == "s3cret-bad" && c.Port != 0 {
 			return fmt.Errorf("bad host %s", c.Host)
 		}
 		return nil
@@ -341,8 +233,6 @@ func TestSecretMerged(t *testing.T) {
 	for _, tt := range []struct{ file, want string }{
 		{"db: {host: s3cret-bad}\nfl: {host: s3cret-ok}\n", "midflight: $SM_DB: db: invalid value for db (redacted)"},
 		{"db: {host: s3cret-ok}\nfl: {host: s3cret-bad}\n", "midflight: -fl: fl: invalid value for fl (redacted)"},
-		{"db: {host: s3cret-panic}\nfl: {host: s3cret-ok}\n", "midflight: $SM_DB: db: panic: (redacted, as db is secret)"},
-		{"db: {host: s3cret-ok}\nfl: {host: s3cret-panic}\n", "midflight: -fl: fl: panic: (redacted, as fl is secret)"},
 	} {
 		replaceFile(t, path, tt.file)
 		err := s.Reload(t.Context())

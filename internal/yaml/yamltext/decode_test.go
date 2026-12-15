@@ -683,7 +683,9 @@ services:
 }
 
 // linearInputs are inputs of size proportional to n that once exhibited
-// or could exhibit super-linear decoding time.
+// or could exhibit super-linear decoding time. They decode to the end,
+// except TagDirectives, which the limit of %TAG directives per document
+// stops early; without the limit they take quadratic time.
 var linearInputs = []struct {
 	name string
 	gen  func(n int) string
@@ -733,6 +735,7 @@ var linearInputs = []struct {
 		return b.String()
 	}},
 	{"Comments", func(n int) string { return "a: b\n" + strings.Repeat("# comment\n", n) + "c: d\n" }},
+	{"TagDirectives", tagDirectives},
 }
 
 // TestDecoderLinear checks that decoding time grows linearly with the size
@@ -746,7 +749,7 @@ func TestDecoderLinear(t *testing.T) {
 			d.reset(in, nil, WithDepthLimit(1<<20))
 			for {
 				if _, err := d.ReadToken(); err != nil {
-					if err != io.EOF {
+					if err != io.EOF && !errors.Is(err, errTagDirectives) {
 						t.Fatal(err)
 					}
 					return

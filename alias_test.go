@@ -138,8 +138,8 @@ func TestAliasSources(t *testing.T) {
 // for a merging var.
 //
 // It also checks that the origin is the old key's position, errors name
-// the var at that position, an empty old key gives no value, and a YAML
-// alias cannot copy a secret through an old key.
+// the var at that position, an empty old key gives no value, and the
+// error of a secret given through an old key is redacted.
 func TestAliasFiles(t *testing.T) {
 	t.Parallel()
 	define := func(s *Set) (*Var[int], *Var[mergePool]) {
@@ -218,19 +218,10 @@ func TestAliasFiles(t *testing.T) {
 
 	t.Run("secret", func(t *testing.T) {
 		t.Parallel()
-		path := writeFile(t, "old_token: &t hunter2\nname: *t\n")
+		path := writeFile(t, "old_token: {hunter2: 1}\n")
 		s := New(WithFiles(path), WithLogger(discard))
 		s.Define("token", "", "", Secret(), Alias("old_token"))
-		s.Define("name", "", "")
 		err := s.Init(t.Context())
-		wantError(t, err, `the alias "*t" copies the secret token; secrets must not be copied`)
-		if strings.Contains(err.Error(), "hunter2") {
-			t.Errorf("error %q shows the secret", err)
-		}
-		path = writeFile(t, "old_token: {hunter2: 1}\n")
-		s = New(WithFiles(path), WithLogger(discard))
-		s.Define("token", "", "", Secret(), Alias("old_token"))
-		err = s.Init(t.Context())
 		wantError(t, err, path+":1:12: token: invalid value for token (redacted)")
 		if strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("error %q shows the secret", err)
@@ -415,40 +406,6 @@ func TestEnvFileUnknownEnv(t *testing.T) {
 	}
 	if got := s.Status().UnknownEnv; !slices.Equal(got, []string{"ENVFILETEST_NAME_FILE"}) {
 		t.Errorf("UnknownEnv %q", got)
-	}
-}
-
-// TestEnvFilePanics checks that the panic of a check given a value read with
-// EnvFile keeps its value and stack for a var that is not secret, as for its
-// environment variable, and loses them for a secret var.
-func TestEnvFilePanics(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "v")
-	if err := os.WriteFile(path, []byte("hunter2\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, secret := range []bool{false, true} {
-		s := New(WithEnvPrefix("APP"), WithLogger(discard),
-			WithLookupEnv(func(name string) (string, bool) { return path, name == "APP_V_FILE" }))
-		opts := []VarOption{EnvFile(), Check(func(v string) error {
-			if v != "" { // the default passes
-				panic("bad " + v)
-			}
-			return nil
-		})}
-		if secret {
-			opts = append(opts, Secret())
-		}
-		s.Define("v", "", "", opts...)
-		err := s.Init(t.Context())
-		if !secret {
-			wantPanic(t, err, "bad hunter2", "v", "$APP_V_FILE")
-			continue
-		}
-		p, ok := errors.AsType[*PanicError](err)
-		if !ok || p.Stack != nil || strings.Contains(err.Error(), "hunter2") {
-			t.Errorf("secret: error %v, panic %#v", err, p)
-		}
 	}
 }
 

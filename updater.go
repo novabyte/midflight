@@ -23,8 +23,10 @@ import (
 // An updater runs until ctx is done, then returns nil. It returns an error
 // only if it cannot go on. The errors of its changes, such as a failed
 // Reload, are logged, reported to [MetricsHooks] or to the requester, and
-// do not stop it, nor do the panics that the Set recovers (see
-// [PanicError]).
+// do not stop it. A panic of the program's code that its changes call,
+// such as a check, reaches the updater and ends the program, as on any
+// goroutine; [Watch] and [Signal] recover theirs (see "Errors and panics"
+// in the package docs).
 type Updater func(ctx context.Context, s *Set) error
 
 // Run runs the updaters, each in its own goroutine, and returns once all
@@ -99,10 +101,9 @@ func (s *Set) Run(ctx context.Context, updaters ...Updater) error {
 // If a file is missing or a reload fails, the vars keep their values and
 // the problem is logged once until it changes: at Warn for a file that
 // cannot be found or read, and at Error for a failed reload, one record
-// per problem (see [Error]) with the stack of each panic, also past the
-// errors that the reload returns. [Set.Status] reports it until the file
-// is back or a reload succeeds. A failed reload is tried again:
-//   - at each poll, if it could not read a file;
+// per problem (see [Error]). [Set.Status] reports it until the file is
+// back or a reload succeeds. A failed reload is tried again:
+//   - at each poll, if it could not read a file or panicked;
 //   - when a file changes, if a file has an invalid value;
 //   - when a file changes or an override is made or cleared, if a check of
 //     the Set refused it.
@@ -112,12 +113,16 @@ func (s *Set) Run(ctx context.Context, updaters ...Updater) error {
 // a reload fails on a new unknown key; with [WarnUnknownKeys], each
 // unknown key is logged once while it stays in its file.
 //
-// Panics fail the reload, or are logged once the values are applied, as
-// for Reload (see "Errors and panics" in the package docs). Watch does not
-// wait for the observers of a reload, so a slow observer does not delay
-// its polls. A reload in progress stops when ctx is done. While it reads
-// the files, even in a read that hangs, overrides do not wait for it (see
-// "Updaters" in the package docs).
+// Watch recovers the panics of the program's code that it calls, such as
+// a check or an unmarshaler, and logs each at Error with its value and
+// stack. A reload that panics fails and applies nothing; a panic once the
+// values of a reload are applied, such as in [MetricsHooks].Read, leaves
+// them applied. A panic in an observer is logged as for Reload (see
+// "Errors and panics" in the package docs). Watch does not wait for the
+// observers of a reload, so a slow observer does not delay its polls. A
+// reload in progress stops when ctx is done. While it reads the files,
+// even in a read that hangs, overrides do not wait for it (see "Updaters"
+// in the package docs).
 func Watch(interval time.Duration) Updater {
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -125,16 +130,10 @@ func Watch(interval time.Duration) Updater {
 	return func(ctx context.Context, s *Set) error {
 		w := watcher{seen: make(map[string]os.FileInfo), failed: make(map[string]string)}
 		var lastErr string // of the last failed reload, logged once
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-t.C:
-			}
+		// poll reloads the files if they must be read again.
+		poll := func() {
 			if !w.changed(ctx, s) {
-				continue
+				return
 			}
 			s.trace(ctx, "midflight: reloading", "updater", "watch")
 			n, err := s.reloadAs(ctx, TriggerWatch)
@@ -145,6 +144,18 @@ func Watch(interval time.Duration) Updater {
 			case err.Error() != lastErr:
 				lastErr = err.Error()
 				s.logReloadFailure("watch", err)
+			}
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+			}
+			if p := catch(panicUpdater, poll); p != nil {
+				s.logUpdaterPanic("watch", p)
 			}
 		}
 	}
@@ -306,11 +317,15 @@ func Signal(sigs ...os.Signal) Updater {
 			case <-ctx.Done():
 				return nil
 			case sig := <-c:
-				s.trace(ctx, "midflight: reloading", "updater", "signal", "signal", sig.String())
-				if n, err := s.reloadAs(ctx, TriggerSignal); err != nil {
-					s.logReloadFailure("signal", err)
-				} else {
-					s.logger().Info("midflight: reloaded", "updater", "signal", "signal", sig.String(), "changes", n)
+				if p := catch(panicUpdater, func() {
+					s.trace(ctx, "midflight: reloading", "updater", "signal", "signal", sig.String())
+					if n, err := s.reloadAs(ctx, TriggerSignal); err != nil {
+						s.logReloadFailure("signal", err)
+					} else {
+						s.logger().Info("midflight: reloaded", "updater", "signal", "signal", sig.String(), "changes", n)
+					}
+				}); p != nil {
+					s.logUpdaterPanic("signal", p)
 				}
 			}
 		}
@@ -325,10 +340,9 @@ var signalSink = make(chan os.Signal, 1)
 
 // logReloadFailure logs err, the error of a reload by an updater, as one
 // Error record per problem (see Error) with its key and origin, and the
-// stack of each panic, also for the panics past the errors that err counts
-// (see allErrors).
+// stack of a panic that the updater recovered (see Set.reloadAs).
 func (s *Set) logReloadFailure(updater string, err error) {
-	for e := range allErrors(err) {
+	for e := range Errors(err) {
 		args := []any{"updater", updater}
 		if e.Key != "" {
 			args = append(args, "key", e.Key)
@@ -337,9 +351,17 @@ func (s *Set) logReloadFailure(updater string, err error) {
 			args = append(args, "origin", e.Origin)
 		}
 		args = append(args, "err", e)
-		if p, ok := panicOf(e); ok && len(p.Stack) > 0 { // none for a secret
+		if p, ok := panicOf(e); ok {
 			args = append(args, "stack", string(p.Stack))
 		}
 		s.logger().Error("midflight: reload failed, values unchanged", args...)
 	}
+}
+
+// logUpdaterPanic logs p, a panic that the updater (Watch or Signal)
+// recovered outside the read of a reload, such as in a MetricsHooks
+// function, at Error with its stack. The values of the reload stay as its
+// read left them. No lock of s may be held.
+func (s *Set) logUpdaterPanic(updater string, p *PanicError) {
+	s.logger().Error("midflight: updater panicked", "updater", updater, "err", p, "stack", string(p.Stack))
 }

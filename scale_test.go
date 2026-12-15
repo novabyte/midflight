@@ -63,39 +63,32 @@ func BenchmarkOverrideSnapshot(b *testing.B) {
 	}
 }
 
-// BenchmarkOverrideCheck measures an Override of one var of a Set with one
-// Set check that reads v0. Sub-benchmark "other" overrides another var, so
-// the check does not run; "read" overrides v0, so it runs. Before, every
-// update ran every check on a copy of the states of all the vars.
+// BenchmarkOverrideCheck measures an Override of v0 in a Set with one Set
+// check that reads it. Before, every update ran every check on a copy of
+// the states of all the vars.
 func BenchmarkOverrideCheck(b *testing.B) {
 	for _, n := range scaleSizes {
-		for _, which := range []string{"other", "read"} {
-			b.Run(fmt.Sprintf("vars=%d/%s", n, which), func(b *testing.B) {
-				s, vars := newScaleSet(b, n, func(s *Set, vars []*Var[int]) {
-					s.Check(func(snap *Snapshot) error {
-						if vars[0].In(snap) < 0 {
-							return fmt.Errorf("v0 is negative")
-						}
-						return nil
-					})
-				})
-				v := vars[n-1]
-				if which == "read" {
-					v = vars[0]
-				}
-				b.ReportAllocs()
-				i := 0
-				for b.Loop() {
-					i++
-					if err := v.Override(b.Context(), i, "admin"); err != nil {
-						b.Fatal(err)
+		b.Run(fmt.Sprintf("vars=%d", n), func(b *testing.B) {
+			s, vars := newScaleSet(b, n, func(s *Set, vars []*Var[int]) {
+				s.Check(func(snap *Snapshot) error {
+					if vars[0].In(snap) < 0 {
+						return fmt.Errorf("v0 is negative")
 					}
-				}
-				if err := s.Sync(context.Background()); err != nil {
+					return nil
+				})
+			})
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				if err := vars[0].Override(b.Context(), i, "admin"); err != nil {
 					b.Fatal(err)
 				}
-			})
-		}
+			}
+			if err := s.Sync(context.Background()); err != nil {
+				b.Fatal(err)
+			}
+		})
 	}
 }
 

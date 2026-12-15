@@ -10,7 +10,8 @@ import (
 )
 
 // TestLoadAllocs checks how many allocations Load makes per type: none for
-// values that need no copy, one for a list, and the copy alone for maps.
+// values that need no copy, before Init too, one for a list, and the copy
+// alone for maps.
 func TestLoadAllocs(t *testing.T) {
 	// Not parallel: AllocsPerRun counts the allocations of the whole process.
 	type names []string
@@ -26,14 +27,18 @@ func TestLoadAllocs(t *testing.T) {
 	empty := s.Define("empty", []int{}, "", Dynamic())
 	tags := s.Define("tags", map[string]int{"a": 1}, "", Dynamic())
 	env := s.Define("env", KeyValues{"A": "1", "B": "2"}, "", Dynamic())
+	read := func() { _, _, _, _ = port.Load(), timeout.Load(), name.Load(), when.Load() }
+	if n := testing.AllocsPerRun(100, read); n != 0 {
+		t.Errorf("Load before Init allocates %v times", n)
+	}
 	if err := s.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if n := testing.AllocsPerRun(100, func() { _, _, _, _ = port.Load(), timeout.Load(), name.Load(), when.Load() }); n != 0 {
+	if n := testing.AllocsPerRun(100, read); n != 0 {
 		t.Errorf("Load allocates %v times", n)
 	}
-	// After Init, a value that needs no copy is read with the atomic load
-	// alone, whether the read changed it or not.
+	// A value that needs no copy is read with the atomic load alone,
+	// whether Init changed it or not.
 	if !port.loadState().direct || !name.loadState().direct || hosts.loadState().direct {
 		t.Error("Load does not return the values that need no copy as they are")
 	}
@@ -73,22 +78,6 @@ func BenchmarkLoad(b *testing.B) {
 	if err := s.Init(b.Context()); err != nil {
 		b.Fatal(err)
 	}
-	b.RunParallel(func(pb *testing.PB) {
-		n := 0
-		for pb.Next() {
-			n += port.Load()
-		}
-		_ = n
-	})
-}
-
-// BenchmarkLoadBeforeInit reads a var from parallel goroutines before
-// Init, where each read records an early read (see Var.readEarly). Only
-// the first read writes the flag, so readers do not contend on its cache
-// line.
-func BenchmarkLoadBeforeInit(b *testing.B) {
-	s := New(WithLogger(discard))
-	port := s.Define("port", 8080, "", Dynamic())
 	b.RunParallel(func(pb *testing.PB) {
 		n := 0
 		for pb.Next() {

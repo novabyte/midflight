@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -63,6 +64,62 @@ func TestSignal(t *testing.T) {
 		case <-deadline:
 			t.Fatal("no reload")
 		}
+	}
+}
+
+// TestSignalRecoversReloadPanics checks that Signal recovers the panic of a
+// var check that its reload calls: the reload fails and applies nothing,
+// an Error record shows its value and stack, Status and MetricsHooks.Read
+// get the *PanicError without them, and a later signal applies a good
+// edit. Before, the panic ended the program.
+func TestSignalRecoversReloadPanics(t *testing.T) {
+	// Not parallel: SIGHUP goes to the whole process.
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGHUP) // in case it arrives before the updater is ready
+	defer signal.Stop(c)
+
+	fsys := &lockedFS{files: fstest.MapFS{"c.yaml": {Data: []byte("a: 1\n")}}}
+	var logs syncBuffer
+	var r recorder
+	s := New(WithFS(fsys), WithFiles("c.yaml"), WithLogger(textLogger(&logs, false)), WithMetricsHooks(r.metrics()))
+	a := s.Define("a", 0, "", Dynamic(), Check(checkBug))
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runSet(t, s, Signal(syscall.SIGHUP))
+	// hupUntil sends SIGHUP until logs holds record.
+	hupUntil := func(record string) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for !strings.Contains(logs.String(), record) {
+			if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-deadline:
+				t.Fatalf("no record %s in:\n%s", record, logs.String())
+			}
+		}
+	}
+
+	fsys.set("c.yaml", &fstest.MapFile{Data: []byte("a: 13\n")})
+	hupUntil(`level=ERROR msg="midflight: reload failed, values unchanged" updater=signal err="midflight: panic: check bug" stack="goroutine `)
+	wantValue(t, a, 1, SourceFile)
+	wantHiddenPanic(t, s.Status().Err, "check bug")
+	r.mu.Lock()
+	last := r.reads[len(r.reads)-1]
+	r.mu.Unlock()
+	if last.trigger != TriggerSignal {
+		t.Errorf("last read %+v", last)
+	}
+	wantHiddenPanic(t, last.err, "check bug")
+
+	fsys.set("c.yaml", &fstest.MapFile{Data: []byte("a: 3\n")})
+	hupUntil(`level=INFO msg="midflight: reloaded" updater=signal signal=hangup changes=1`)
+	wantValue(t, a, 3, SourceFile)
+	if st := s.Status(); !st.OK() {
+		t.Errorf("status after a good edit %+v", st)
 	}
 }
 

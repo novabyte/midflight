@@ -280,11 +280,11 @@
 // Input that ends in the middle of a construct (e.g. an unterminated
 // quoted scalar or flow collection) is a syntax error that matches
 // [io.ErrUnexpectedEOF]. The limits of [yamltext.WithDepthLimit],
-// [yamltext.WithByteLimit] and alias expansion (relative to the input, and
-// [yamltext.WithAliasLimit]) are errors that match [yamltext.ErrDepthLimit],
-// [yamltext.ErrByteLimit] and [yamltext.ErrAliasLimit]. Decode options such
-// as these, passed to [Unmarshal] or [UnmarshalRead], configure the Decoder
-// they create.
+// [yamltext.WithByteLimit] and alias expansion (relative to the input, at
+// most 1<<20 replayed tokens per document, and [yamltext.WithAliasLimit])
+// are errors that match [yamltext.ErrDepthLimit], [yamltext.ErrByteLimit]
+// and [yamltext.ErrAliasLimit]. Decode options such as these, passed to
+// [Unmarshal] or [UnmarshalRead], configure the Decoder they create.
 //
 // Messages quote text from the input, such as keys, values, alias names
 // and tag handles, escaped as by strconv.Quote and shortened to about 100

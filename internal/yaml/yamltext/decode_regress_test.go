@@ -5,11 +5,13 @@ package yamltext
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 // decodeModes decodes in from a byte slice and through a one-byte reader
@@ -517,5 +519,131 @@ func TestDecoderRegressionAllocs(t *testing.T) {
 	read()
 	if n := testing.AllocsPerRun(100, read); n != 0 {
 		t.Errorf("AllocsPerRun = %v, want 0", n)
+	}
+}
+
+// tagDirectives returns a document with n %TAG directives of distinct
+// handles, whose root node uses the last of them. The handles have the same
+// length, so that comparing two of them costs the same however many there are.
+func tagDirectives(n int) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "%%TAG !t%05d! tag:example.com,2000:t%d/\n", i, i)
+	}
+	fmt.Fprintf(&b, "--- !t%05d!x a\n", n-1)
+	return b.String()
+}
+
+// TestDecoderTagDirectiveLimit checks that a document may have 64 %TAG
+// directives, that the 65th is an error at its position, and that the
+// count starts afresh with each document. Before, the directives were
+// unbounded and each one compared its handle with all those before it, so
+// 40,000 of them (1.7 MB) took a second to decode.
+func TestDecoderTagDirectiveLimit(t *testing.T) {
+	const tag = `":a<tag:example.com,2000:t63/x>`
+	runDecoderCases(t, []decoderCase{{
+		name: "AtLimit",
+		in:   tagDirectives(64),
+		want: tag,
+	}, {
+		name: "PerDocument",
+		in:   tagDirectives(64) + "...\n" + tagDirectives(64),
+		want: tag + " " + tag,
+	}, {
+		name:    "OverLimit",
+		in:      tagDirectives(65),
+		wantErr: "yaml: line 65, column 1: too many %TAG directives (at most 64 per document)",
+	}, {
+		name:    "OverLimitSecondDocument",
+		in:      tagDirectives(64) + "...\n" + tagDirectives(65),
+		wantErr: "yaml: line 131, column 1: too many %TAG directives (at most 64 per document)",
+	}, {
+		name:    "Many",
+		in:      tagDirectives(40000),
+		wantErr: "yaml: line 65, column 1: too many %TAG directives (at most 64 per document)",
+	}})
+}
+
+// aliasTokens returns a document of about pad bytes of comments, then an
+// anchored sequence of 1022 one-byte scalars (the first anchored as x) and
+// a sequence of n aliases to it, which replay n<<10 tokens. The comments
+// raise the budget relative to the input above the tokens replayed.
+func aliasTokens(pad, n int) string {
+	var b strings.Builder
+	for b.Len() < pad {
+		b.WriteString("# " + strings.Repeat("padding ", 15) + "\n")
+	}
+	b.WriteString("a: &a [&x x" + strings.Repeat(", x", 1021) + "]\n")
+	b.WriteString("b: [*a" + strings.Repeat(", *a", n-1) + "]\n")
+	return b.String()
+}
+
+// countTokens reads in from a byte slice or a reader (mode) to its end and
+// returns the number of tokens read and the error, nil at the end.
+func countTokens(mode, in string, opts ...Options) (int, error) {
+	d := new(Decoder)
+	if mode == "bytes" {
+		d.reset([]byte(in), nil, opts...)
+	} else {
+		d.Reset(strings.NewReader(in), opts...)
+	}
+	for n := 0; ; n++ {
+		if _, err := d.ReadToken(); err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return n, err
+		}
+	}
+}
+
+// TestDecoderAliasTokenLimit checks that the aliases of a document replay
+// at most maxReplayTokens tokens, whatever their size and whatever
+// WithAliasLimit: exactly that many decode, in each document of a stream,
+// and one more fails at the alias that replays it. Before, comments raised
+// the budget relative to the input enough to replay millions of one-byte
+// tokens, which cost far more memory to unmarshal than their text.
+func TestDecoderAliasTokenLimit(t *testing.T) {
+	atLimit := aliasTokens(64<<10, maxReplayTokens>>10)
+	over := atLimit + "c: *x\n"
+	wantErr := fmt.Sprintf(`yaml: line %d, column 4: alias expansion exceeds the limit (at "/c")`, strings.Count(atLimit, "\n")+1)
+	for _, opts := range [][]Options{nil, {WithAliasLimit(1 << 40)}} {
+		for _, mode := range []string{"bytes", "reader"} {
+			if _, err := countTokens(mode, atLimit, opts...); err != nil {
+				t.Errorf("%s %v: %d replayed tokens: %v", mode, opts, maxReplayTokens, err)
+			}
+			if _, err := countTokens(mode, atLimit+"---\n"+atLimit, opts...); err != nil {
+				t.Errorf("%s %v: two documents of %d replayed tokens: %v", mode, opts, maxReplayTokens, err)
+			}
+			if _, err := countTokens(mode, over, opts...); !errors.Is(err, ErrAliasLimit) || err.Error() != wantErr {
+				t.Errorf("%s %v: %d replayed tokens: error = %v, want %s", mode, opts, maxReplayTokens+1, err, wantErr)
+			}
+		}
+	}
+}
+
+// TestDecoderAliasTokenLimitQuick checks that a "billion laughs" of
+// one-byte scalars, which comments keep within the budget relative to the
+// input for tens of millions of tokens, stops quickly at maxReplayTokens.
+func TestDecoderAliasTokenLimitQuick(t *testing.T) {
+	in := strings.ReplaceAll(paddedLaughs(1<<20), "lol", "x")
+	for _, mode := range []string{"bytes", "reader"} {
+		start := time.Now()
+		n, err := countTokens(mode, in)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrAliasLimit) {
+			t.Fatalf("%s: error = %v, want %v", mode, err, ErrAliasLimit)
+		}
+		// The replayed tokens and the few that the input holds.
+		if n <= maxReplayTokens || n > maxReplayTokens+1000 {
+			t.Errorf("%s: read %d tokens, want %d replayed and a few more", mode, n, maxReplayTokens)
+		}
+		if testing.Short() || raceEnabled {
+			continue // timings are not meaningful
+		}
+		t.Logf("%s: failed after %v", mode, elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("%s: took %v, want a quick failure", mode, elapsed)
+		}
 	}
 }

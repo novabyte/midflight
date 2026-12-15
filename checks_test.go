@@ -4,7 +4,6 @@
 package midflight
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -356,91 +355,6 @@ func TestChecksCallingTheSet(t *testing.T) {
 	}
 	if n == 0 {
 		t.Error("check not called")
-	}
-}
-
-// TestCheckPanics checks that a panic in a var check becomes the error of
-// the update, with the key and origin of the value, on every path that runs
-// the check, and that the update changes nothing.
-func TestCheckPanics(t *testing.T) {
-	t.Parallel()
-	t.Run("Init env", func(t *testing.T) {
-		t.Parallel()
-		var r recorder
-		env := mapEnv(map[string]string{"CHECKPANIC_A": "13"})
-		s := New(WithEnvPrefix("CHECKPANIC"), WithLookupEnv(env), WithLogger(discard), WithMetricsHooks(r.metrics()))
-		a := s.Define("a", 0, "", Check(checkBug))
-		wantPanic(t, s.Init(t.Context()), "check bug", "a", "$CHECKPANIC_A")
-		wantValue(t, a, 0, SourceDefault)
-		if st := s.Status(); st.Loaded || st.Err == nil {
-			t.Errorf("status %+v", st)
-		}
-		r.wantPanics(t, "a/check")
-	})
-	t.Run("Init file", func(t *testing.T) {
-		t.Parallel()
-		var r recorder
-		path := writeFile(t, "a: 13\n")
-		s := New(WithFiles(path), WithLogger(discard), WithMetricsHooks(r.metrics()))
-		a := s.Define("a", 0, "", Check(checkBug))
-		wantPanic(t, s.Init(t.Context()), "check bug", "a", path+":1:4")
-		wantValue(t, a, 0, SourceDefault)
-		r.wantPanics(t, "a/check")
-	})
-	t.Run("flag", func(t *testing.T) {
-		t.Parallel()
-		var r recorder
-		s := New(WithFlags(newFlags()), WithLogger(discard), WithMetricsHooks(r.metrics()))
-		a := s.Define("a", 0, "", Check(checkBug))
-		wantPanic(t, s.flags.Set("a", "13"), "check bug", "a", "-a") // before Init, as flags are
-		s.flags.Parse(nil)
-		if err := s.Init(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		wantValue(t, a, 0, SourceDefault)
-		r.wantPanics(t, "a/check")
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if want := []string{"a/flag/panic"}; !slices.Equal(r.rejected, want) {
-			t.Errorf("rejected %q, want %q", r.rejected, want)
-		}
-	})
-	for _, tt := range []struct {
-		name     string
-		update   func(t *testing.T, s *Set, a *Var[int], path string) error
-		origin   string // with $path for the path of the file
-		rejected []string
-	}{
-		{"Var.Override", func(_ *testing.T, _ *Set, a *Var[int], _ string) error {
-			return a.Override(context.Background(), 13, "admin")
-		}, "admin", []string{"a/override/panic"}},
-		{"Tx.Patch", func(_ *testing.T, s *Set, _ *Var[int], _ string) error { return patch(s, "a", "13", "admin") }, "admin", []string{"a/override/panic"}},
-		{"Reload", func(t *testing.T, s *Set, _ *Var[int], path string) error {
-			replaceFile(t, path, "a: 13\n")
-			return s.Reload(t.Context())
-		}, "$path:1:4", nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			var r recorder
-			path := writeFile(t, "a: 1\n")
-			s := New(WithFiles(path), WithFlags(newFlags()), WithLogger(discard), WithMetricsHooks(r.metrics()))
-			a := s.Define("a", 0, "", Check(checkBug), Dynamic())
-			s.flags.Parse(nil)
-			if err := s.Init(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			err := tt.update(t, s, a, path)
-			wantPanic(t, err, "check bug", "a", strings.ReplaceAll(tt.origin, "$path", path))
-			wantError(t, err, "panic: check bug")
-			wantValue(t, a, 1, SourceFile)
-			r.wantPanics(t, "a/check")
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if !slices.Equal(r.rejected, tt.rejected) {
-				t.Errorf("rejected %q, want %q", r.rejected, tt.rejected)
-			}
-		})
 	}
 }
 
