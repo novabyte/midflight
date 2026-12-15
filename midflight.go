@@ -302,7 +302,10 @@ type Option struct {
 // only, in [Status].UnknownEnv, and logs each at Warn. The list skips the
 // variables that Kubernetes sets for a service named like the prefix
 // (MYAPP_SERVICE_HOST, MYAPP_PORT=tcp://..., and so on). It is empty with
-// [IgnoreUnknownKeys] and with [WithLookupEnv].
+// [IgnoreUnknownKeys] and with [WithLookupEnv]. Those of a service whose
+// name adds a word, such as MYAPP_SERVER_PORT for myapp-server, may be
+// the variables of vars, which then read them (see "Sources and
+// precedence" in the package docs).
 //
 // WithEnvPrefix panics if prefix is not empty and is not made of ASCII
 // letters, digits and underscores, not starting with a digit.
@@ -776,7 +779,7 @@ func (s *Set) newVar[T any](key string, def T, usage string, o varOptions[T], ty
 		clone, _ = any(typedClone(typ)).(func(T) T)
 	}
 	f := &Var[T]{key: key, usage: usage, env: o.env, secret: o.secret || redacted, dynamic: o.dynamic, envFile: o.envFile, isText: isTextType(t),
-		commas: isSimpleList(pt), repeat: repeats(pt) || pairs, merge: merges(t), pairs: pairs, boolean: isBoolType(t), typ: typ, set: s, checks: checks,
+		simple: isSimpleList(pt), repeat: repeats(pt) || pairs, merge: merges(t), pairs: pairs, boolean: isBoolType(t), typ: typ, set: s, checks: checks,
 		clone: clone, mustSet: o.mustSet}
 	def = f.copy(def)
 	f.def = def
@@ -1475,6 +1478,11 @@ func (s *Set) readSources(ctx context.Context, first bool, what string) (*source
 			texts := []string{er.text}
 			v, err := e.parseOnto(texts, r.fileVals[i])
 			if err != nil {
+				if name := er.origin[1:]; serviceLink(name, er.text) {
+					// Kubernetes set it for a service named like the key,
+					// such as myapp-server for server.port.
+					err = &messageError{err.Error() + " (a Kubernetes service link: set enableServiceLinks: false, or rename the service)", err}
+				}
 				r.errs.add(newError(b.key, SourceEnv, er.origin, err))
 				continue
 			}
@@ -2735,8 +2743,13 @@ func validKey(key string) error {
 // envName returns the environment variable of key (see WithEnvPrefix).
 func envName(prefix, key string) string {
 	name := strings.ToUpper(strings.TrimSuffix(prefix, "_") + "_" + key)
-	return strings.NewReplacer(".", "_", "-", "_").Replace(name)
+	return envSeparators.Replace(name)
 }
+
+// envSeparators writes the separators of keys as underscores, for envName.
+// A Replacer is safe for concurrent use, and building one per call was a
+// fifth of the allocations of Define and Bind.
+var envSeparators = strings.NewReplacer(".", "_", "-", "_")
 
 // unknownEnv returns, sorted, the names of the environment variables with
 // the prefix of s that no var reads, never their values, which may be

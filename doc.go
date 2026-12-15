@@ -39,7 +39,10 @@
 //   - Env: with [WithEnvPrefix]("MYAPP"), MYAPP_SERVER_PORT: the prefix and
 //     the key in upper case, dots and dashes as underscores, or the name
 //     given with [EnvVar]. An empty variable is ignored. Init warns about
-//     the variables with the prefix that no var reads.
+//     the variables with the prefix that no var reads. In Kubernetes, a
+//     Service named myapp-server gives its pods MYAPP_SERVER_PORT=tcp://
+//     followed by its address, which the var server.port then reads: set
+//     enableServiceLinks: false in such pods.
 //   - Flag: -server.port (see [WithFlags]), if set.
 //   - Override: a value set by the program (see "Overrides and clusters").
 //
@@ -72,18 +75,16 @@
 // such an override.
 //
 // Environment variables, flags and [Tx.Patch] read text the same way, as
-// YAML, but for the commas of lists: 8080 is a number, 5s a duration,
-// [a, b] a list, {x: 1} a mapping.
+// YAML: 8080 is a number, 5s a duration, [a, b] a list, {x: 1} a mapping.
 //
 //   - Strings and [encoding.TextUnmarshaler] types take the text as it is.
 //   - A bool also takes the forms of strconv.ParseBool: 1, 0, t, f, T and
 //     F, as in -debug=1. Files take only the YAML true and false.
-//   - In an environment variable or a patch, a list of simple values may
-//     also be written a, b. Text that starts with "[" is a YAML list,
-//     unless it is invalid YAML, as in [::1]:7970, [::2]:7970. [] is the
-//     empty list.
-//   - The flag of a list takes one item, commas included, unless its text
-//     is a YAML list. It may be repeated to add items: -tag a -tag b,c
+//   - The text of a list of simple values is one item, commas included,
+//     unless it is a YAML list: a,b is one item, and [a, b] two. Text that
+//     starts with "[" is a YAML list, unless it is invalid YAML, as an IPv6
+//     address with a port ([::1]:7970) is. [] is the empty list.
+//   - The flag of a list may be repeated to add items: -tag a -tag b,c
 //     -tag [d, e] gives a, "b,c", d and e. An occurrence that is null adds
 //     no item, so the flag sets nothing if every occurrence is null, and
 //     -tag [] gives the empty list.
@@ -178,7 +179,9 @@
 // [Set.Update]), after the var checks, in order, one update at a time. If
 // one fails, the update fails with all their errors and changes nothing.
 // Each error names the vars that its check read from a source other than
-// the default, with their origins.
+// the default, with their origins. A check reports several problems by
+// returning them joined, as errors.Join does: each is then an error of
+// its own, naming all those vars.
 //
 // A Group.Check reads every field of its group, at any depth. For a config
 // tree bound by one [Set.Bind], check each section with the Check of its
@@ -520,12 +523,14 @@
 //
 // # Errors and panics
 //
-// An update that fails changes nothing. Init and Reload return all their
-// problems, at most 100 then a count, joined; each is an [*Error] with its
-// key, source and origin, and [Errors] lists them. Text quoted from files
-// is escaped and cut to 100 bytes, so errors stay short and on one line. Test
-// with errors.Is for [ErrRequired], [ErrRestartOnly], [ErrUnknownKey] and
-// the context errors.
+// An update that fails changes nothing. Init and Reload return all the
+// problems they find, at most 100 then a count, joined; each is an
+// [*Error] with its key, source and origin, and [Errors] lists them. A YAML
+// error stops the reading of its file, and the Set checks run once every
+// value is valid, so fixing the problems may reveal others (see
+// [Set.Init]). Text quoted from files is escaped and cut to 100 bytes, so
+// errors stay short and on one line. Test with errors.Is for
+// [ErrRequired], [ErrRestartOnly], [ErrUnknownKey] and the context errors.
 //
 // Code that an update runs, such as a Set check, must not make updates or
 // call Init, Reload or [Set.Sync]. Observers and the [Set.OnOverride] and
@@ -592,6 +597,8 @@
 // probe, defines them in a small Set of its own that reads the
 // [Set.Files] of the program with [IgnoreUnknownKeys], so that other
 // invalid settings cannot fail it (see the auxiliary command example).
+// Its flags are those of its vars only, as the flag package refuses
+// others: give such a command only the flags of its settings.
 //
 // # Testing
 //

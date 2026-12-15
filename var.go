@@ -79,7 +79,7 @@ type base struct {
 	mustSet bool // a source other than the default must set it (see Required)
 	envFile bool // env names a file that holds the value with the suffix _FILE (see EnvFile)
 	isText  bool // read from text as is (see isText)
-	commas  bool // a list of simple values, which text other than a flag may give as a,b (see Var.parseList)
+	simple  bool // a list of simple values, whose text is one item unless it is a YAML list (see Var.parseList)
 	repeat  bool // a list, whose flag may be repeated to add items (see repeats)
 	merge   bool // each source builds on the value of the one below (see merges)
 	pairs   bool // a KeyValues, read from text as one pair or a YAML list (see Var.readPairs)
@@ -887,7 +887,7 @@ func (v *Var[T]) readOverride(st staged, whole, read bool) (any, error) {
 	case read && v.merge:
 		return v.parseOnto(st.texts, v.below(SourceOverride))
 	}
-	return v.parseGiven(st.texts, false)
+	return v.parseGiven(st.texts)
 }
 
 // parseOnto reads a value of the var from texts onto below, the value of
@@ -895,7 +895,7 @@ func (v *Var[T]) readOverride(st staged, whole, read bool) (any, error) {
 // gives one text, except a repeated flag, which gives one per occurrence
 // (see unmarshal).
 func (v *Var[T]) parseOnto(texts []string, below staged) (any, error) {
-	value, err := v.unmarshal(texts, below, false)
+	value, err := v.unmarshal(texts, below)
 	if err != nil {
 		return nil, err
 	}
@@ -906,15 +906,11 @@ func (v *Var[T]) parseOnto(texts []string, below staged) (any, error) {
 }
 
 // unmarshal reads a value of the var from texts onto below, as parseOnto
-// does, without checking it. flag tells that texts are the occurrences of
-// the flag, which only a list of simple values reads differently (see
-// Var.parseList); as such a list does not merge, parseOnto passes false
-// also for Set.derive, which reads the flags of vars that merge again.
-// Only a repeated flag gives more than one text (see repeats): the items
-// of each later list are appended, and the pairs of each later KeyValues
-// text are added (see Var.readPairs).
-func (v *Var[T]) unmarshal(texts []string, below staged, flag bool) (T, error) {
-	value, err := v.fromText(texts[0], v.start(below), flag)
+// does, without checking it. Only a repeated flag gives more than one
+// text (see repeats): the items of each later list are appended, and the
+// pairs of each later KeyValues text are added (see Var.readPairs).
+func (v *Var[T]) unmarshal(texts []string, below staged) (T, error) {
+	value, err := v.fromText(texts[0], v.start(below))
 	for _, text := range texts[1:] {
 		if err != nil {
 			break
@@ -924,7 +920,7 @@ func (v *Var[T]) unmarshal(texts []string, below staged, flag bool) (T, error) {
 			continue
 		}
 		var more T
-		if more, err = v.fromText(text, more, flag); err == nil {
+		if more, err = v.fromText(text, more); err == nil {
 			value = appendItems(value, more)
 		}
 	}
@@ -936,13 +932,12 @@ func (v *Var[T]) unmarshal(texts []string, below staged, flag bool) (T, error) {
 
 // fromText reads a value of the var from text onto value, with the rules
 // shared by every source of text: those of Var.parseList for a list of
-// simple values, where flag tells that text is an occurrence of the flag,
-// of Var.readPairs for a KeyValues, or else of unmarshalText, after
-// boolText for a bool.
-func (v *Var[T]) fromText(text string, value T, flag bool) (T, error) {
+// simple values, of Var.readPairs for a KeyValues, or else of
+// unmarshalText, after boolText for a bool.
+func (v *Var[T]) fromText(text string, value T) (T, error) {
 	switch {
-	case v.commas:
-		return v.parseList(text, flag)
+	case v.simple:
+		return v.parseList(text)
 	case v.pairs:
 		return v.readPairs(text, value)
 	case v.boolean:
@@ -1023,44 +1018,42 @@ func (v *Var[T]) valueType() reflect.Type {
 	return reflect.TypeFor[T]()
 }
 
-// parseList reads a list of simple values from text: items separated by
-// commas (see the function parseList), or a single item if flag (the text
-// of one occurrence of the flag), a YAML list, or the YAML null (no list),
-// so that the text of any list reads back as the same list. Text that
-// starts with "[" is a YAML list. If it is not valid YAML (see
-// syntaxError), it is read as items when every item that starts with "["
-// holds a "]" and no item holds a quote, as for IPv6 addresses with a
-// port ([::1]:7970). Otherwise the YAML syntax error is reported, as for a
-// YAML list with a typo.
-func (v *Var[T]) parseList(text string, flag bool) (T, error) {
+// parseList reads a list of simple values from text: a single item (see
+// the function oneItem), a YAML list, or the YAML null (no list), so that
+// the text of any list reads back as the same list. Text that starts with
+// "[" is a YAML list. If it is not valid YAML (see syntaxError), it is
+// read as one item when it holds a "]" and no quote, as for an IPv6
+// address with a port ([::1]:7970). Otherwise the YAML syntax error is
+// reported, as for a YAML list with a typo.
+func (v *Var[T]) parseList(text string) (T, error) {
 	zero := v.zero()
 	opts := v.set.yamlOptions()
 	switch {
 	case isNull(text):
 		return zero, nil
 	case !isListText(text):
-		return v.items(text, opts, false, flag)
+		return v.oneItem(text, opts, false)
 	}
 	value, err := v.readText(text, zero)
 	if err == nil {
 		return value, nil
 	}
 	if syntaxErr := syntaxError(text); syntaxErr != nil {
-		if items, itemsErr := v.items(text, opts, true, flag); itemsErr == nil {
-			return items, nil
+		if item, itemErr := v.oneItem(text, opts, true); itemErr == nil {
+			return item, nil
 		}
 		return zero, syntaxErr
 	}
 	return zero, err
 }
 
-// items reads a list of simple values from text, as items separated by
-// commas, or as one item (see the function parseList).
-func (v *Var[T]) items(text string, opts yaml.Options, brackets, one bool) (T, error) {
+// oneItem reads a list of one simple value from text (see the function
+// oneItem).
+func (v *Var[T]) oneItem(text string, opts yaml.Options, brackets bool) (T, error) {
 	if v.typ == nil {
-		return parseList[T](text, opts, brackets, one)
+		return oneItem[T](text, opts, brackets)
 	}
-	rv, err := parseItems(text, v.typ, opts, brackets, one)
+	rv, err := oneItemOf(text, v.typ, opts, brackets)
 	if err != nil {
 		return v.zero(), err
 	}

@@ -96,7 +96,7 @@ func (v *flagValue[T]) Set(text string) error {
 	}
 	st := staged{origin: origin} // no value, if null
 	if !null {
-		x, err := v.f.parseGiven(texts, true)
+		x, err := v.f.parseGiven(texts)
 		if err != nil {
 			v.f.set.metricRejected(v.f.key, SourceFlag, rejectReason(err), err)
 			return err
@@ -123,12 +123,12 @@ func (v *flagValue[T]) recordAlias() {
 }
 
 // parseGiven reads a value of v from texts: the occurrences of its flag,
-// if flag, or the text given to Tx.Patch. Unless v merges, it checks the
-// value. The value of a var that merges builds on the sources below it,
-// which are not read yet, so Init reads it again onto them and checks it
-// (see Set.derive).
-func (v *Var[T]) parseGiven(texts []string, flag bool) (any, error) {
-	value, err := v.unmarshal(texts, staged{}, flag)
+// or the text given to Tx.Patch. Unless v merges, it checks the value. The
+// value of a var that merges builds on the sources below it, which are
+// not read yet, so Init reads it again onto them and checks it (see
+// Set.derive).
+func (v *Var[T]) parseGiven(texts []string) (any, error) {
+	value, err := v.unmarshal(texts, staged{})
 	if err != nil {
 		return nil, err
 	}

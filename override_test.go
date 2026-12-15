@@ -113,7 +113,7 @@ type overrideDB struct {
 // update: one call, in the order of each var's first change, with each
 // var's last change. Tx.Patch of a struct or map var gives a patch with
 // its text. Var.Override, Tx.Override, Tx.Apply replaces and Tx.Patch of
-// a var that does not merge (a list given as a, b included) give a
+// a var that does not merge (a list given as [b, 'c'] included) give a
 // replace with the whole value, Redacted and secret values revealed. A
 // clear gives a clear, and an update whose clears change nothing no call.
 func TestOverrideOpKinds(t *testing.T) {
@@ -131,7 +131,7 @@ func TestOverrideOpKinds(t *testing.T) {
 
 	err := s.Update(t.Context(), "admin", func(tx *Tx) error {
 		tx.Patch("db", "{host: x}") // replaced by the patch below, in this position
-		tx.Patch("tags", "b, c")
+		tx.Patch("tags", "[b, 'c']")
 		tx.Override(token, "s3cret")
 		tx.Apply(OverrideOp{Key: "limits", Text: "{y: 2}"})
 		tx.Patch("db", "{port: 6432, password: pw}")

@@ -255,7 +255,7 @@ func TestRedactedTextSources(t *testing.T) {
 	t.Parallel()
 	flags := newFlags()
 	s := New(WithEnvPrefix("APP"), WithFlags(flags), WithLogger(discard))
-	env := map[string]string{"APP_KEYS": "a, b", "APP_ENV": "A=1,2", "APP_ON": "true"}
+	env := map[string]string{"APP_KEYS": "[a, b]", "APP_ENV": "A=1,2", "APP_ON": "true"}
 	s.lookupEnv = func(name string) (string, bool) { v, ok := env[name]; return v, ok }
 	keys := s.Define("keys", Redacted[[]string]{}, "", Dynamic())
 	tags := s.Define("tags", Redact([]string{"x"}), "")

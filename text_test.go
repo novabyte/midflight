@@ -163,11 +163,13 @@ func wantSourcesError[T any](t *testing.T, def T, text, want string, opts ...Var
 }
 
 // TestTextLists checks that every text source (environment, flags,
-// Tx.Patch) reads lists by the same rules, with the same errors, except
-// that a flag does not split at commas. Lists of simple values and of IPv6
-// addresses with a port are comma-separated items, or one item in a flag,
-// [::1] alone is a YAML list, null sets nothing (the default stays), []
-// is the empty list, and other lists are YAML. Before, null gave nil.
+// Tx.Patch) reads lists by the same rules, with the same errors. A list of
+// simple values is one item, commas included, unless its text is a YAML
+// list; an IPv6 address with a port is one item, [::1] alone is a YAML
+// list, null sets nothing (the default stays), [] is the empty list, and
+// other lists are YAML. Before, null gave nil, and the environment and
+// Tx.Patch split the text of a list at commas, so a database address
+// holding a comma silently became two items.
 func TestTextLists(t *testing.T) {
 	t.Parallel()
 	wantSources(t, []string{}, "a", []string{"a"})
@@ -181,28 +183,17 @@ func TestTextLists(t *testing.T) {
 	wantSources(t, []point{}, "[{x: 1}]", []point{{X: 1}})
 	wantSources(t, []netip.AddrPort{}, "[::1]:7970", []netip.AddrPort{netip.MustParseAddrPort("[::1]:7970")})
 
-	// Comma-separated items, which a flag reads as one item.
-	wantItems(t, []string{"d"}, " a:1 , b:2", []string{"a:1", "b:2"}, "", []string{"a:1 , b:2"}, "")
-	wantItems(t, []string{}, "[::1]:7970, [fd00::2]:7970,10.0.0.3:7970", []string{"[::1]:7970", "[fd00::2]:7970", "10.0.0.3:7970"}, "",
-		[]string{"[::1]:7970, [fd00::2]:7970,10.0.0.3:7970"}, "")
-	wantItems(t, []string{}, "a,", nil, "item 2 of the list is empty", []string{"a,"}, "")
-	wantItems(t, []string{}, "[a]b, [c", nil, "unexpected content after node", []string{"[a]b, [c"}, "")
-	wantItems(t, []int{}, "1,2,3", []int{1, 2, 3}, "", nil, `item 1 of the list: yaml: cannot unmarshal YAML string "1,2,3" into Go int`)
-	wantItems(t, []time.Duration{}, "1s, 2m", []time.Duration{time.Second, 2 * time.Minute}, "", nil, `unknown unit "s, " in duration "1s, 2m"`)
-	wantItems(t, []slog.Level{}, "debug,WARN", []slog.Level{slog.LevelDebug, slog.LevelWarn}, "", nil, `level string "debug,WARN": unknown name`)
-	wantItems(t, []netip.AddrPort{}, "[::1]:7970,[::2]:7970",
-		[]netip.AddrPort{netip.MustParseAddrPort("[::1]:7970"), netip.MustParseAddrPort("[::2]:7970")}, "", nil, "mapping values are not allowed")
-
-	tooMany := Check(func(p []int) error {
-		if len(p) > 3 {
-			return errors.New("too many")
-		}
-		return nil
-	})
-	wantItems(t, []int{}, "1,,3", nil, "item 2 of the list is empty", nil, `cannot unmarshal YAML string "1,,3" into Go int`)
-	wantItems(t, []int{}, "1,x", nil, `item 2 of the list: yaml: cannot unmarshal YAML string "x" into Go int`, nil, `"1,x"`)
-	wantItems(t, []int{}, "1,2,3,4", nil, "too many", nil, `"1,2,3,4"`, tooMany)
-	// A YAML list with a typo is not read as items.
+	// Commas are part of the item.
+	wantSources(t, []string{"d"}, " a:1 , b:2", []string{"a:1 , b:2"})
+	wantSources(t, []string{}, "u:p@h1,h2-rw:5432/db", []string{"u:p@h1,h2-rw:5432/db"})
+	wantSources(t, []string{}, "a,", []string{"a,"})
+	wantSources(t, []string{}, "[a]b, [c", []string{"[a]b, [c"})
+	wantSourcesError(t, []int{}, "1,2,3", `item 1 of the list: yaml: cannot unmarshal YAML string "1,2,3" into Go int`)
+	wantSourcesError(t, []time.Duration{}, "1s, 2m", `unknown unit "s, " in duration "1s, 2m"`)
+	wantSourcesError(t, []slog.Level{}, "debug,WARN", `level string "debug,WARN": unknown name`)
+	wantSourcesError(t, []netip.AddrPort{}, "[::1]:7970,[::2]:7970", "mapping values are not allowed")
+	wantSources(t, []int{}, "[1, 2, 3]", []int{1, 2, 3})
+	// A YAML list with a typo is not read as an item.
 	wantSourcesError(t, []string{}, "[a, b", "yaml: line 1, column 6: unexpected end of input in flow collection")
 	wantSourcesError(t, []string{}, `["[::1]:7970"`, "unexpected end of input in flow collection")
 	// Other lists accept only YAML lists.
@@ -211,29 +202,6 @@ func TestTextLists(t *testing.T) {
 	// The errors of a secret list do not show the text.
 	wantSourcesError(t, []int{}, "1,s3cret", "invalid value (redacted)", Secret())
 	wantSourcesError(t, []int{}, "s3cret", "invalid value (redacted)", Secret())
-}
-
-// wantItems checks that the environment and Tx.Patch read text, a list
-// of items separated by commas, as want, or reject it with an error that
-// contains err if err is not empty, and that a flag reads it as one item:
-// flagWant, or an error that contains flagErr if flagErr is not empty.
-func wantItems[T any](t *testing.T, def T, text string, want T, err string, flagWant T, flagErr string, opts ...VarOption) {
-	t.Helper()
-	r := readSources(t, def, text, opts...)
-	for _, i := range []int{0, 2} {
-		switch {
-		case err == "" && (r.errs[i] != nil || !reflect.DeepEqual(r.values[i], want)):
-			t.Errorf("%s %q gives %#v, %v; want %#v", textSources[i], text, r.values[i], r.errs[i], want)
-		case err != "" && (r.errs[i] == nil || !strings.Contains(r.errs[i].Error(), err)):
-			t.Errorf("%s %q: error %v, want %q", textSources[i], text, r.errs[i], err)
-		}
-	}
-	switch {
-	case flagErr == "" && (r.errs[1] != nil || !reflect.DeepEqual(r.values[1], flagWant)):
-		t.Errorf("flag %q gives %#v, %v; want %#v", text, r.values[1], r.errs[1], flagWant)
-	case flagErr != "" && (r.errs[1] == nil || !strings.Contains(r.errs[1].Error(), flagErr)):
-		t.Errorf("flag %q: error %v, want %q", text, r.errs[1], flagErr)
-	}
 }
 
 // TestBoolText checks that the text of a bool, of a named bool type, of a
@@ -380,16 +348,16 @@ func (p *panicText) UnmarshalText(b []byte) error {
 }
 
 // TestUnmarshalerPanics checks that the panic of an unmarshaler of a
-// value of the environment, here an item of a comma list, reaches the
+// value of the environment, here an item of a list, reaches the
 // caller of Init, and that a Reload then makes the first read (see
 // TestPanicsReachCaller for the other sources).
 func TestUnmarshalerPanics(t *testing.T) {
 	t.Parallel()
-	env := map[string]string{"UP_L": "x, boom"}
+	env := map[string]string{"UP_L": "[x, boom]"}
 	s := New(WithEnvPrefix("UP"), WithLookupEnv(mapEnv(env)), WithLogger(discard))
 	l := s.Define("l", []panicText(nil), "", Dynamic())
 	wantPanicMsg(t, "unmarshal bug", func() { s.Init(t.Context()) })
-	env["UP_L"] = "x, y"
+	env["UP_L"] = "[x, y]"
 	if err := s.Reload(t.Context()); err != nil { // reads the environment, as Init does
 		t.Fatal(err)
 	}
@@ -496,7 +464,7 @@ func TestTextMerge(t *testing.T) {
 func TestTextMergeReload(t *testing.T) {
 	// Not parallel: t.Setenv.
 	t.Setenv("TR_DB", "{port: 3}")
-	t.Setenv("TR_LIST", "a, b")
+	t.Setenv("TR_LIST", "[a, b]")
 	path := writeFile(t, "db: {host: a, port: 1}\nfl: {host: a}\nlist: [x]\n")
 	var buf syncBuffer
 	flags := newFlags()

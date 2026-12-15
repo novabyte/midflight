@@ -280,9 +280,9 @@ func boolText(text string) string {
 }
 
 // isSimpleList reports whether t is a list of simple values (numbers,
-// booleans, strings and text types), which the text of the environment
-// and of patches may write as items separated by commas, and a flag as
-// one item (see Var.parseList).
+// booleans, strings and text types), whose text from the environment, a
+// flag or a patch is one item unless it is a YAML list (see
+// Var.parseList).
 func isSimpleList(t reflect.Type) bool {
 	if t.Kind() != reflect.Slice || hasMethods(t) {
 		return false
@@ -333,16 +333,16 @@ func isNull(text string) bool {
 // applies (see "Sources and precedence" in the package docs).
 func (b *base) nullText(text string) bool { return !b.isText && isNull(text) }
 
-// parseList reads a list of simple values of type T (see isSimpleList)
-// from text as items separated by commas, or as a single item if one (the
-// text of a flag). Each item, trimmed of spaces, is read as the text of
-// one value (see unmarshalText). An empty item is an error. If brackets,
-// so is an item that starts with "[" but holds no "]", or that holds a
+// oneItem reads a list of one simple value of type T (see isSimpleList)
+// from text, trimmed of spaces and read as the text of one value (see
+// unmarshalText), commas included. Empty text is an error. If brackets,
+// so is text that starts with "[" but holds no "]", or that holds a
 // quote: it comes from a YAML list with a typo rather than from a value
-// such as an IPv6 address with a port.
-func parseList[T any](text string, opts yaml.Options, brackets, one bool) (T, error) {
+// such as an IPv6 address with a port. Its errors speak of item 1, as
+// those of a YAML list do.
+func oneItem[T any](text string, opts yaml.Options, brackets bool) (T, error) {
 	var v T
-	rv, err := parseItems(text, reflect.TypeFor[T](), opts, brackets, one)
+	rv, err := oneItemOf(text, reflect.TypeFor[T](), opts, brackets)
 	if err != nil {
 		return v, err
 	}
@@ -350,32 +350,25 @@ func parseList[T any](text string, opts yaml.Options, brackets, one bool) (T, er
 	return v, nil
 }
 
-// parseItems is parseList for a list of type t, or a Redacted of one.
-func parseItems(text string, t reflect.Type, opts yaml.Options, brackets, one bool) (reflect.Value, error) {
+// oneItemOf is oneItem for a list of type t, or a Redacted of one.
+func oneItemOf(text string, t reflect.Type, opts yaml.Options, brackets bool) (reflect.Value, error) {
 	if e := redactedElem(t); e != nil {
-		rv, err := parseItems(text, e, opts, brackets, one)
+		rv, err := oneItemOf(text, e, opts, brackets)
 		if err != nil {
 			return rv, err
 		}
 		return reflect.ValueOf(redactValue(t, rv)), nil
 	}
-	items := []string{text}
-	if !one {
-		items = strings.Split(text, ",")
+	item := strings.TrimSpace(text)
+	switch {
+	case item == "":
+		return reflect.Value{}, errors.New("item 1 of the list is empty")
+	case brackets && (strings.HasPrefix(item, "[") && !strings.Contains(item, "]") || strings.ContainsAny(item, `"'`)):
+		return reflect.Value{}, errors.New("item 1 of the list looks like part of a YAML list")
 	}
-	rv := reflect.MakeSlice(t, len(items), len(items))
-	elemText := isTextType(t.Elem())
-	for i, item := range items {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			return reflect.Value{}, fmt.Errorf("item %d of the list is empty", i+1)
-		}
-		if brackets && (strings.HasPrefix(item, "[") && !strings.Contains(item, "]") || strings.ContainsAny(item, `"'`)) {
-			return reflect.Value{}, fmt.Errorf("item %d of the list looks like part of a YAML list", i+1)
-		}
-		if err := unmarshalText(item, rv.Index(i).Addr().Interface(), elemText, opts); err != nil {
-			return reflect.Value{}, fmt.Errorf("item %d of the list: %w", i+1, err)
-		}
+	rv := reflect.MakeSlice(t, 1, 1)
+	if err := unmarshalText(item, rv.Index(0).Addr().Interface(), isTextType(t.Elem()), opts); err != nil {
+		return reflect.Value{}, fmt.Errorf("item 1 of the list: %w", err)
 	}
 	return rv, nil
 }

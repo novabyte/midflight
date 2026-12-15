@@ -248,3 +248,29 @@ func TestYAMLHints(t *testing.T) {
 		t.Errorf("secret error %v", err)
 	}
 }
+
+// TestServiceLinkHint checks that the error of a value that Kubernetes set
+// for a service named like a key, such as MYAPP_SERVER_PORT=tcp://... for
+// myapp-server, says so, also for a secret var, and that other errors of
+// the environment get no such hint.
+func TestServiceLinkHint(t *testing.T) {
+	t.Parallel()
+	const hint = "(a Kubernetes service link: set enableServiceLinks: false, or rename the service)"
+	env := map[string]string{"SLH_SERVER_PORT": "tcp://10.0.0.11:7451", "SLH_ADMIN_PORT": "tcp://10.0.0.12:80", "SLH_DB_PORT": "x"}
+	s := New(WithEnvPrefix("SLH"), WithLookupEnv(mapEnv(env)), WithLogger(discard))
+	s.Define("server.port", 7450, "")
+	s.Define("admin.port", 0, "", Secret())
+	s.Define("db.port", 5432, "")
+	var msgs []string
+	for e := range Errors(s.Init(t.Context())) {
+		msgs = append(msgs, e.Error())
+	}
+	want := []string{
+		`midflight: $SLH_SERVER_PORT: server.port: yaml: cannot unmarshal YAML string "tcp://10.0.0.11:7451" into Go int ` + hint,
+		"midflight: $SLH_ADMIN_PORT: admin.port: invalid value (redacted) " + hint,
+		`midflight: $SLH_DB_PORT: db.port: yaml: cannot unmarshal YAML string "x" into Go int`,
+	}
+	if strings.Join(msgs, "\n") != strings.Join(want, "\n") {
+		t.Errorf("errors\n%s\nwant\n%s", strings.Join(msgs, "\n"), strings.Join(want, "\n"))
+	}
+}

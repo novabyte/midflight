@@ -281,8 +281,10 @@ func (s *Set) checkUpdate(next *Snapshot, all []resolvedUpdate, sources bool) er
 // each naming the vars that the check read from a source other than their
 // default. If restart, snap holds the states that a restart would apply.
 // The error of a check that read a secret through In is replaced by one
-// that names the secret, never its value. The panic of a check goes on to
-// the caller. s.updateMu must be held.
+// that names the secret, never its value. An error that wraps several, as
+// errors.Join does, gives one error per error it wraps, each naming every
+// var that the check read. The panic of a check goes on to the caller.
+// s.updateMu must be held.
 func (s *Set) runChecks(checks []*setCheck, snap *Snapshot, restart bool) []error {
 	var errs []error
 	for _, c := range checks {
@@ -296,24 +298,32 @@ func (s *Set) runChecks(checks []*setCheck, snap *Snapshot, restart bool) []erro
 		case secret != nil:
 			err = fmt.Errorf("check failed (redacted, as it read the secret %s)", secret.key)
 		}
-		msg := "midflight: "
+		prefix := "midflight: "
 		if restart {
-			msg += "after a restart: "
+			prefix += "after a restart: "
 		}
 		if c.name != "" {
-			msg += c.name + ": "
+			prefix += c.name + ": "
 		}
-		msg += err.Error()
 		var from []string // the vars read from sources other than their default
 		for _, i := range in {
 			if h := snap.entries[i].head(snap.state(i)); h.source != SourceDefault {
 				from = append(from, fmt.Sprintf("%s from %s %q", snap.entries[i].common().key, h.source, h.origin))
 			}
 		}
+		suffix := ""
 		if len(from) > 0 {
-			msg += " (read " + strings.Join(from, ", ") + ")"
+			suffix = " (read " + strings.Join(from, ", ") + ")"
 		}
-		errs = append(errs, newErrorMsg("", 0, "", err, msg)) // no single source
+		// Only the error itself is split: one that wraps a joined error
+		// keeps its own message.
+		parts := []error{err}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok && len(joined.Unwrap()) > 0 {
+			parts = joined.Unwrap()
+		}
+		for _, part := range parts {
+			errs = append(errs, newErrorMsg("", 0, "", part, prefix+part.Error()+suffix)) // no single source
+		}
 	}
 	s.trace(context.Background(), "midflight: checks of the set ran", "checks", len(checks), "failed", len(errs), "restart", restart)
 	return errs

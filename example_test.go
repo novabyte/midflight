@@ -1262,10 +1262,9 @@ func ExampleSet_Define_structs() {
 }
 
 // Lists take a YAML list, whose items may contain commas, in environment
-// variables, flags and Tx.Patch. Environment variables and Tx.Patch also
-// take comma-separated items (IPv6 addresses with a port work). A flag
-// takes one item, commas included, unless its text is a YAML list; it may
-// be repeated, each use adding its items.
+// variables, flags and Tx.Patch. Text that is not a YAML list is one item,
+// commas included, as an IPv6 address with a port or a database address
+// is. A flag may be repeated, each use adding its items.
 func ExampleSet_Define_lists() {
 	flags := flag.NewFlagSet("myapp", flag.ContinueOnError)
 	cfg := midflight.New(midflight.WithFlags(flags), midflight.WithLogger(slog.New(slog.DiscardHandler)))
@@ -1281,7 +1280,7 @@ func ExampleSet_Define_lists() {
 	fmt.Println(seeds.Load())
 	fmt.Printf("%q\n", tags.Load())
 	err := cfg.Update(context.Background(), "admin", func(tx *midflight.Tx) error {
-		tx.Patch("tags", "x, y")
+		tx.Patch("tags", "[x, 'y,z']")
 		return nil
 	})
 	if err != nil {
@@ -1291,7 +1290,7 @@ func ExampleSet_Define_lists() {
 	// Output:
 	// [[::1]:7970 10.0.0.3:7970]
 	// ["a" "b,c" "d" "e"]
-	// ["x" "y"] as [x, y]
+	// ["x" "y,z"] as [x, "y,z"]
 }
 
 // PrintDefaults writes the help for a program's settings, for use in the

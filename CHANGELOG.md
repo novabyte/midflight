@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Environment variables, `EnvFile` files and `Tx.Patch` no longer split lists at commas, as flags already did not: `MYAPP_TAGS=b,c` is one item. Write `MYAPP_TAGS='[b, c]'` for several. Before, a value holding commas, such as a database address with several hosts, was split into items silently.
+- A Set or Group check that returns `errors.Join(a, b)` reports two errors, each naming the vars the check read, instead of one error over two lines.
+- When a var cannot read an environment variable that Kubernetes set for a service, such as `MYAPP_SERVER_PORT=tcp://10.0.0.11:8080` for a service named `myapp-server`, the error adds a hint: set `enableServiceLinks: false` or rename the service. "Sources and precedence" in the package docs explains the clash.
+- `Define` and `Bind` allocate less: a config of 250 settings loads with 8% fewer allocations.
+
 ## [0.10.0] - 2026-12-15
 
 The second preview release. `Set.Bind` binds nested config structs, and reloads no longer make overrides wait. Most entries below are breaking: read them before you upgrade. It requires Go 1.27 or later and has no dependencies outside the standard library.

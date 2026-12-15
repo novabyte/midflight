@@ -482,6 +482,44 @@ func TestSetCheckOrigins(t *testing.T) {
 	}
 }
 
+// TestSetCheckJoined checks that a Set or Group check that returns several
+// errors joined reports each as a problem of its own, each naming the
+// vars that the check read, and that a joined error wrapped in another
+// stays one problem. Before, errors.Join gave one *Error over two lines.
+func TestSetCheckJoined(t *testing.T) {
+	t.Parallel()
+	s := New(WithLookupEnv(mapEnv(map[string]string{"SCJ_LO": "3"})), WithEnvPrefix("SCJ"), WithLogger(discard))
+	lo := s.Define("lo", 0, "")
+	hi := s.Define("hi", 0, "")
+	s.Check(func(snap *Snapshot) error {
+		lo, hi := lo.In(snap), hi.In(snap)
+		return errors.Join(fmt.Errorf("lo %d exceeds hi %d", lo, hi), nil, errors.New("hi must be positive"))
+	})
+	s.Check(func(snap *Snapshot) error {
+		return fmt.Errorf("wrapped: %w", errors.Join(errors.New("a"), errors.New("b")))
+	})
+	type limits struct {
+		Min int `usage:"lowest"`
+	}
+	s.Bind("limits", &limits{}).Check(func(limits) error {
+		return errors.Join(errors.New("first"), errors.New("second"))
+	})
+	var msgs []string
+	for e := range Errors(s.Init(t.Context())) {
+		msgs = append(msgs, e.Error())
+	}
+	want := []string{
+		`midflight: lo 3 exceeds hi 0 (read lo from env "$SCJ_LO")`,
+		`midflight: hi must be positive (read lo from env "$SCJ_LO")`,
+		"midflight: wrapped: a\nb",
+		"midflight: limits: first",
+		"midflight: limits: second",
+	}
+	if !slices.Equal(msgs, want) {
+		t.Errorf("errors %q, want %q", msgs, want)
+	}
+}
+
 // TestSetCheckVars checks Set checks that read a few vars with In on their
 // Snapshot. They get the values of the update, accept and refuse updates,
 // and name only the vars they read.
