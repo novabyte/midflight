@@ -4,6 +4,7 @@
 package midflight
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 	"time"
 
@@ -403,6 +405,83 @@ func TestMergeKeys(t *testing.T) {
 	wantSources(t, []string(nil), "[<<]", []string{"<<"})
 	wantSources(t, "", "<<: x", "<<: x")
 	roundTrip(t, map[string]int{"<<": 1, "a": 2})
+}
+
+// TestJSONFiles checks that a JSON file reads as YAML, whatever its name,
+// as "Files" in the package docs promises: the output of encoding/json,
+// compact or indented with tabs, CRLF line ends, a BOM, and every escape
+// of JSON, \/ and surrogate pairs included. It also checks the documented
+// differences from encoding/json: keys do not come from json tags, a null
+// sets nothing, a duration in nanoseconds and a duplicate key are errors,
+// and a // comment is not a comment.
+func TestJSONFiles(t *testing.T) {
+	t.Parallel()
+	type poolConfig struct {
+		MaxConns int               `json:"max" usage:"most connections"`
+		Timeout  time.Duration     `usage:"timeout"`
+		Hosts    []string          `usage:"hosts"`
+		Labels   map[string]string `usage:"labels"`
+	}
+	type vars struct {
+		name    *Var[string]
+		ratio   *Var[float64]
+		debug   *Var[bool]
+		workers *Var[int]
+		pool    *Group[poolConfig]
+	}
+	read := func(data string) (vars, error) {
+		s := New(WithFS(fstest.MapFS{"config.json": {Data: []byte(data)}}), WithFiles("config.json"),
+			WithUnknownKeys(RejectUnknownKeys), WithLogger(discard))
+		def := poolConfig{MaxConns: 10}
+		v := vars{s.Define("name", "", ""), s.Define("ratio", 0.0, ""), s.Define("debug", false, ""),
+			s.Define("workers", 4, ""), s.Bind("pool", &def)}
+		return v, s.Init(t.Context())
+	}
+
+	const name = `a<b> & "c" \ é 😀 /`
+	src := map[string]any{"name": name, "ratio": 0.25, "debug": true, "workers": nil,
+		"pool": map[string]any{"max_conns": 20, "timeout": "2s", "hosts": []string{"h1", "h2"}, "labels": map[string]string{"env": "prod"}}}
+	compact, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tabs, _ := json.MarshalIndent(src, "", "\t")
+	spaces, _ := json.MarshalIndent(src, "", "  ")
+	want := poolConfig{MaxConns: 20, Timeout: 2 * time.Second, Hosts: []string{"h1", "h2"}, Labels: map[string]string{"env": "prod"}}
+	for _, c := range []struct{ desc, data string }{
+		{"compact", string(compact)},
+		{"tabs", string(tabs)},
+		{"CRLF and BOM", "\ufeff" + strings.ReplaceAll(string(spaces), "\n", "\r\n")},
+		{"escapes", `{"name": "a\u003Cb\u003e \u0026 \"c\" \\ \u00e9 \uD83D\uDE00 \/", "ratio": 2.5e-1, "debug": true, "workers": null,` +
+			` "pool": {"max_conns": 20, "timeout": "2s", "hosts": ["h1", "h2"], "labels": {"env": "prod"}}}`},
+	} {
+		v, err := read(c.data)
+		if err != nil {
+			t.Errorf("%s: %v", c.desc, err)
+			continue
+		}
+		if got := v.name.Load(); got != name {
+			t.Errorf("%s: name = %q, want %q", c.desc, got, name)
+		}
+		if v.ratio.Load() != 0.25 || !v.debug.Load() {
+			t.Errorf("%s: ratio = %v, debug = %v", c.desc, v.ratio.Load(), v.debug.Load())
+		}
+		if v.workers.Load() != 4 || v.workers.Info().Source != SourceDefault {
+			t.Errorf("%s: workers = %d from %v, want the default (null sets nothing)", c.desc, v.workers.Load(), v.workers.Info().Source)
+		}
+		if got := v.pool.Load(); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: pool = %+v, want %+v", c.desc, got, want)
+		}
+	}
+
+	_, err = read(`{"pool": {"max": 20}}`)
+	wantError(t, err, `config.json:1:11: unknown key "pool.max"`)
+	_, err = read(`{"pool": {"timeout": 2000000000}}`)
+	wantError(t, err, "config.json:1:22: pool.timeout: ", "use a unit, e.g. 5s")
+	_, err = read(`{"workers": 1, "workers": 2}`)
+	wantError(t, err, `config.json:1:16: yaml: duplicate mapping key "workers"`)
+	_, err = read("{\n  // the number of workers\n  \"workers\": 2\n}\n")
+	wantError(t, err, "config.json:2:3: unknown key")
 }
 
 // TestFailedFirstInit checks that after a failed first Init, Reload and

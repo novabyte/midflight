@@ -19,7 +19,7 @@ import (
 	"github.com/novabyte/midflight/internal/yaml/yamltext"
 )
 
-// A File is a YAML file read by a Set (see [Set.Files]).
+// A File is a YAML or JSON file read by a Set (see [Set.Files]).
 type File struct {
 	// Path is the path of the file as given, a name in the file system of
 	// WithFS if set.
@@ -28,10 +28,10 @@ type File struct {
 	Optional bool
 }
 
-// WithFiles returns an Option that makes Init read the YAML files at
-// paths, each taking precedence over the files before it. A missing file
-// is an error. The files of [WithFilesFlag] replace them (see "Files" in
-// the package docs, also for pipes, which Init reads once). WithFiles
+// WithFiles returns an Option that makes Init read the YAML or JSON files
+// at paths, each taking precedence over the files before it. A missing
+// file is an error. The files of [WithFilesFlag] replace them (see "Files"
+// in the package docs, also for pipes, which Init reads once). WithFiles
 // panics if a path is empty.
 func WithFiles(paths ...string) Option { return withFiles("WithFiles", paths, false) }
 
@@ -54,9 +54,9 @@ func withFiles(name string, paths []string, optional bool) Option {
 }
 
 // WithFilesFlag returns an Option that lets the command line and the
-// environment name the YAML files that Init reads, in place of those of
-// [WithFiles] and [WithOptionalFiles]. These files must exist. With the
-// prefix "MYAPP" and the name "config":
+// environment name the YAML or JSON files that Init reads, in place of
+// those of [WithFiles] and [WithOptionalFiles]. These files must exist.
+// With the prefix "MYAPP" and the name "config":
 //
 //	myapp -config /etc/myapp/base.yaml -config /etc/myapp/local.yaml
 //	MYAPP_CONFIG=/etc/myapp/base.yaml:/etc/myapp/local.yaml myapp
@@ -110,7 +110,7 @@ func WithFS(fsys fs.FS) Option { return Option{func(o *options) { o.fsys = fsys 
 // the notes in parentheses, given the files of WithFiles and
 // WithOptionalFiles, which the flag replaces.
 func filesFlagUsage(defaults []File) string {
-	usage := "read settings from the YAML `file`"
+	usage := "read settings from the YAML or JSON `file`"
 	if len(defaults) > 0 {
 		usage += " in place of the default files"
 	}

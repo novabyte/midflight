@@ -1,9 +1,9 @@
 // Copyright 2026 Chris Molozian, and Midflight Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package midflight reads typed configuration values from YAML files,
-// environment variables, command-line flags and defaults in code, and lets
-// them change while the program runs.
+// Package midflight reads typed configuration values from YAML or JSON
+// files, environment variables, command-line flags and defaults in code,
+// and lets them change while the program runs.
 //
 // A [Set] holds the vars. [Set.Define] adds a [Var] with a key, a default
 // (whose type is the type of the var) and a usage string. A program defines
@@ -34,8 +34,8 @@
 // A var takes its value from the highest of its sources that gives one, in
 // this order (see [Source]): Default < File < Env < Flag < Override.
 //
-//   - File: the YAML files (see "Files"), a later one winning. The key
-//     "server.port" is port in the mapping server.
+//   - File: the YAML or JSON files (see "Files"), a later one winning. The
+//     key "server.port" is port in the mapping server.
 //   - Env: with [WithEnvPrefix]("MYAPP"), MYAPP_SERVER_PORT: the prefix and
 //     the key in upper case, dots and dashes as underscores, or the name
 //     given with [EnvVar]. An empty variable is ignored. Init warns about
@@ -357,6 +357,21 @@
 //     into several files. A quoted '<<' is an ordinary key.
 //   - Kinds are strict: quote text that looks like a number.
 //   - Integers with leading zeros, such as 0644, are refused: write 0o644.
+//
+// A JSON file is a YAML file, since YAML 1.2 is a superset of JSON, so a
+// file such as config.json is read as one written in YAML, whatever its
+// name: its top level is an object, and its origins and errors give lines
+// and columns. Where it differs from encoding/json:
+//
+//   - The keys of struct fields come from their yaml tags or [KeyNaming]
+//     (see "Config structs"), never from json tags. With
+//     [LowerCamelCase], MaxConns has the key maxConns.
+//   - A duration is a string with a unit, such as "30s", not the
+//     nanoseconds that encoding/json writes for a time.Duration.
+//   - A duplicate key is an error.
+//   - A null sets nothing (see "Sources and precedence").
+//   - It is not checked as strict JSON: it may hold YAML, such as #
+//     comments. The // comments of JSONC are not comments.
 //
 // A file is found through symbolic links. It holds at most 4 MiB (see
 // [WithMaxFileSize]), and its aliases may expand to four times that. A

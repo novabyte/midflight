@@ -3,7 +3,7 @@ Midflight
 
 > Use config values from flags, environment, or files as controls you can change mid-flight.
 
-Midflight is a configuration library for Go. You define each setting once, as a typed value with a key, a default and a description, and Midflight reads it from YAML files, environment variables and command-line flags. Settings can change while the program runs: edit a file, send a signal, or override a value from your own admin endpoint, and the program picks up the new value without a restart.
+Midflight is a configuration library for Go. You define each setting once, as a typed value with a key, a default and a description, and Midflight reads it from YAML or JSON files, environment variables and command-line flags. Settings can change while the program runs: edit a file, send a signal, or override a value from your own admin endpoint, and the program picks up the new value without a restart.
 
 Every change is validated before it's applied, and is applied as a whole or not at all. A bad value or a typo pushed to a config file is refused: the running service keeps its last good values and reports what's wrong.
 
@@ -21,7 +21,7 @@ Midflight was created and is maintained by Chris Molozian ([@novabyte](https://g
 * **Typo detection** - Unknown keys in files are reported at startup and new ones are rejected on reload. Misspelt environment variables are reported, and renamed keys keep working.
 * **Secrets** - Keep secret values out of logs, errors and help text, and read them from mounted secret files.
 * **Built for operations** - Health status, metrics hooks for any metrics library, structured logs with `log/slog`, and generated help for your flags.
-* **No dependencies** - Only the Go standard library, with a YAML 1.2 parser built in.
+* **No dependencies** - Only the Go standard library, with a YAML 1.2 parser built in, which reads JSON files too.
 
 Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/midflight) for the full reference, and at [`example_test.go`](example_test.go) for runnable examples.
 
@@ -268,7 +268,7 @@ To read one field, `searchCfg.Ref(&def.Retry.Backoff)` returns a typed handle wi
 
   ```
     -config file
-      	read settings from the YAML file; repeat the flag for more files, later ones taking precedence ($SHOP_CONFIG: files separated as in PATH)
+      	read settings from the YAML or JSON file; repeat the flag for more files, later ones taking precedence ($SHOP_CONFIG: files separated as in PATH)
 
   http:
     -http.addr string

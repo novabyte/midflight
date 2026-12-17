@@ -33,7 +33,7 @@ type Source uint8
 
 const (
 	SourceDefault  Source = iota + 1 // the default value given to Set.Define
-	SourceFile                       // a YAML file (see WithFiles)
+	SourceFile                       // a YAML or JSON file (see WithFiles)
 	SourceEnv                        // an environment variable (see WithEnvPrefix and EnvVar)
 	SourceFlag                       // a command-line flag (see WithFlags)
 	SourceOverride                   // a runtime override, until it is cleared

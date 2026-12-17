@@ -1314,7 +1314,7 @@ func ExampleSet_PrintDefaults() {
 	// Usage: myapp [flags]
 	//
 	//   -config file
-	//     	read settings from the YAML file in place of the default files; repeat the flag for more files, later ones taking precedence ($MYAPP_CONFIG: files separated as in PATH; default /etc/myapp/config.yaml, optional /etc/myapp/local.yaml)
+	//     	read settings from the YAML or JSON file in place of the default files; repeat the flag for more files, later ones taking precedence ($MYAPP_CONFIG: files separated as in PATH; default /etc/myapp/config.yaml, optional /etc/myapp/local.yaml)
 	//
 	// api:
 	//   -api.token string
@@ -1352,6 +1352,53 @@ func ExampleWithKeyNaming() {
 	// Output:
 	// db.idle-timeout
 	// db.max-conns
+}
+
+// WithFiles reads a JSON file as a YAML file, since YAML 1.2 is a
+// superset of JSON (see "Files" in the package docs). Here
+// WithKeyNaming(LowerCamelCase) gives the fields of a struct the keys that
+// JSON usually has, and a reload refuses a duration in nanoseconds, as
+// encoding/json writes one, with its line and column.
+func ExampleWithFiles_json() {
+	type PoolConfig struct { // in the package that uses it
+		MaxConns    int
+		IdleTimeout time.Duration
+		Hosts       []string
+	}
+	config := `{
+	"server": {"port": 9090, "timeout": "30s"},
+	"pool": {
+		"maxConns": 20,
+		"idleTimeout": "2m",
+		"hosts": ["db1:5432", "db2:5432"]
+	}
+}`
+	fsys := fstest.MapFS{"config.json": {Data: []byte(config)}}
+	cfg := midflight.New(midflight.WithFS(fsys), midflight.WithFiles("config.json"),
+		midflight.WithKeyNaming(midflight.LowerCamelCase), midflight.WithLogger(slog.New(slog.DiscardHandler)))
+	port := cfg.Define("server.port", 8080, "HTTP listen port", midflight.Between(1, 65535))
+	timeout := cfg.Define("server.timeout", 5*time.Second, "request timeout", midflight.Dynamic())
+	def := PoolConfig{MaxConns: 10, IdleTimeout: time.Minute}
+	pool := cfg.Bind("pool", &def,
+		midflight.Field(&def.MaxConns, "most open connections", midflight.Positive()),
+		midflight.Field(&def.IdleTimeout, "how long a connection may stay idle"),
+		midflight.Field(&def.Hosts, "database hosts"),
+	)
+	if err := cfg.Init(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(port.Load(), port.Info().Origin, timeout.Load())
+	fmt.Printf("%+v\n", pool.Load())
+
+	fsys["config.json"] = &fstest.MapFile{Data: []byte(strings.Replace(config, `"30s"`, `30000000000`, 1))}
+	fmt.Println(cfg.Reload(context.Background()))
+	fsys["config.json"] = &fstest.MapFile{Data: []byte(strings.Replace(config, `"30s"`, `"10s"`, 1))}
+	fmt.Println(cfg.Reload(context.Background()), timeout.Load(), timeout.Info().Origin)
+	// Output:
+	// 9090 config.json:2:21 30s
+	// {MaxConns:20 IdleTimeout:2m0s Hosts:[db1:5432 db2:5432]}
+	// midflight: config.json:2:38: server.timeout: yaml: cannot unmarshal YAML number 30000000000 into Go time.Duration: use a unit, e.g. 5s
+	// <nil> 10s config.json:2:38
 }
 
 // WithFilesFlag lets the command line (-config, repeatable) or an

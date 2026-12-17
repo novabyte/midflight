@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- JSON config files are supported: `WithFiles("config.json")` reads a JSON file as YAML, since YAML 1.2 is a superset of JSON, with the same precedence, merging, reloads and errors as a YAML file. "Files" in the package docs lists where it differs from `encoding/json`: keys come from `yaml` tags or `WithKeyNaming`, not `json` tags, a duration is a string with a unit such as `"30s"`, not nanoseconds, and a duplicate key is an error. The usage of the flag of `WithFilesFlag` now reads "read settings from the YAML or JSON file".
+
 ### Changed
 
 - **Breaking:** Environment variables, `EnvFile` files and `Tx.Patch` no longer split lists at commas, as flags already did not: `MYAPP_TAGS=b,c` is one item. Write `MYAPP_TAGS='[b, c]'` for several. Before, a value holding commas, such as a database address with several hosts, was split into items silently.

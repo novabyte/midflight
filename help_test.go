@@ -27,7 +27,7 @@ func TestPrintDefaults(t *testing.T) {
 	var b strings.Builder
 	s.PrintDefaults(&b)
 	want := `  -config file
-    	read settings from the YAML file; repeat the flag for more files, later ones taking precedence ($APP_CONFIG: files separated as in PATH)
+    	read settings from the YAML or JSON file; repeat the flag for more files, later ones taking precedence ($APP_CONFIG: files separated as in PATH)
   -v
     	verbose
 
@@ -64,11 +64,11 @@ server:
 		opts []Option
 		want string
 	}{
-		{nil, "read settings from the YAML file; repeat the flag for more files, later ones taking precedence"},
+		{nil, "read settings from the YAML or JSON file; repeat the flag for more files, later ones taking precedence"},
 		{[]Option{WithOptionalFiles("local.yaml"), WithFiles("base.yaml")},
-			"read settings from the YAML file in place of the default files; repeat the flag for more files, later ones taking precedence (default optional local.yaml, base.yaml)"},
+			"read settings from the YAML or JSON file in place of the default files; repeat the flag for more files, later ones taking precedence (default optional local.yaml, base.yaml)"},
 		{[]Option{WithFiles("base.yaml"), WithEnvPrefix("APP"), WithOptionalFiles("local.yaml")},
-			`read settings from the YAML file in place of the default files; repeat the flag for more files, later ones taking precedence ($APP_CONFIG: files separated as in PATH; default base.yaml, optional local.yaml)`},
+			`read settings from the YAML or JSON file in place of the default files; repeat the flag for more files, later ones taking precedence ($APP_CONFIG: files separated as in PATH; default base.yaml, optional local.yaml)`},
 	} {
 		flags := newFlags()
 		New(append(tc.opts, WithFlags(flags), WithFilesFlag("config"))...)

@@ -47,7 +47,7 @@ import (
 // which prints, for example:
 //
 //	  -config file
-//	    	read settings from the YAML file in place of the default files; repeat the flag for more files, later ones taking precedence ($MYAPP_CONFIG: files separated as in PATH; default /etc/myapp/config.yaml)
+//	    	read settings from the YAML or JSON file in place of the default files; repeat the flag for more files, later ones taking precedence ($MYAPP_CONFIG: files separated as in PATH; default /etc/myapp/config.yaml)
 //
 //	server:
 //	  -server.hosts list
